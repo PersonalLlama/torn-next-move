@@ -1,0 +1,255 @@
+const API = 'https://api.torn.com/v2/', $ = id => document.getElementById(id);
+const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const PREVIEW = !!window.PREVIEW_ONLY;
+const mem = {};
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('tnm.' + k); return v == null ? (k in mem ? mem[k] : d) : JSON.parse(v); } catch (e) { return k in mem ? mem[k] : d; } },
+  set(k, v) { mem[k] = v; try { localStorage.setItem('tnm.' + k, JSON.stringify(v)); } catch (e) { /* storage full or blocked: keep it in memory */ } },
+  del(k) { delete mem[k]; try { localStorage.removeItem('tnm.' + k); } catch (e) { /* nothing stored */ } },
+};
+const loadSettings = () => { const s = store.get('settings', {}); return { ...DEFAULTS, ...s, split: { ...DEFAULTS.split, ...(s.split || {}) } }; };
+let set = loadSettings(), key = PREVIEW ? null : store.get('key', null), demo = PREVIEW, D = null, err = '', busy = false, stopped = false, tab = 'now', timer = 0, toolCat = -1, run = 0;
+
+// ---- API ----
+class ApiError extends Error { constructor(code, msg) { super(msg); this.code = code; } }
+let sent = [], moreOpen = false;
+async function call(path, params) {
+  // Stay well under Torn's limit of 100 calls a minute, which all your tools share.
+  const t = Date.now(); sent = sent.filter(x => t - x < 60000);
+  if (sent.length >= 40) throw new ApiError(5, 'Too many requests in a minute');
+  sent.push(t);
+  const q = new URLSearchParams({ ...params, key, comment: 'NextMove' });
+  let r;
+  try { r = await fetch(API + path + '?' + q, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' }); } catch (e) { throw new ApiError(-1, 'Couldn\u2019t reach Torn. Check your connection.'); }
+  let j; try { j = await r.json(); } catch (e) { throw new ApiError(-2, 'Torn sent an unreadable answer. It may be down for maintenance.'); }
+  if (j && j.error) throw new ApiError(j.error.code, j.error.error || 'Torn refused the request');
+  return j;
+}
+const MAIN = ['profile', 'bars', 'cooldowns', 'refills', 'travel', 'money', 'education', 'organizedcrime', 'missions', 'merits', 'battlestats', 'gym', 'job', 'faction', 'notifications', 'icons', 'stocks', 'virus', 'workstats', 'networth'];
+const allowed = info => { const list = info && info.selections && info.selections.user; return list && list.length ? MAIN.filter(s => list.includes(s)) : MAIN; };
+async function cached(name, maxAge, fn) {
+  const c = store.get('c.' + name, null);
+  if (c && Date.now() - c.t < maxAge) return c.v;
+  try { const v = await fn(); store.set('c.' + name, { t: Date.now(), v }); return v; } catch (e) { if (c) return c.v; throw e; }
+}
+const HOUR = 36e5;
+async function globals() {
+  const g = {}, jobs = [
+    cached('torn', 24 * HOUR, async () => { const j = await call('torn', { selections: 'education,gyms,museum' }); return { education: j.education, gyms: j.gyms, museum: j.museum }; }).then(v => Object.assign(g, v)),
+    cached('stocks', HOUR / 4, async () => (await call('torn/stocks', {})).stocks.map(s => ({ id: s.id, name: s.name, acronym: s.acronym, market: { price: s.market.price }, bonus: s.bonus }))).then(v => g.stocks = v),
+    cached('items', 12 * HOUR, async () => (await call('torn/items', {})).items.map(i => {
+      const a = {}; for (const s of i.value.shops || []) if (s.country && s.country !== 'Torn' && s.buy_price) a[s.country] = s.buy_price;
+      const o = { id: i.id, name: i.name, type: i.type, price: i.value.market_price }; if (Object.keys(a).length) o.abroad = a; return o;
+    })).then(v => g.items = v),
+    cached('point', HOUR, async () => { const p = (await call('market/pointsmarket', {})).pointsmarket; return p && p.length ? Math.min(...p.map(x => x.cost)) : null; }).then(v => g.point = v),
+  ];
+  const res = await Promise.allSettled(jobs);
+  g.failed = res.filter(r => r.status === 'rejected').length;
+  if (g.items) g.byName = Object.fromEntries(g.items.map(i => [i.name.toLowerCase(), i]));
+  return g;
+}
+async function inventory() {
+  return cached('inv', HOUR / 4, async () => {
+    const inv = {};
+    for (const cat of ['Flower', 'Plushie', 'Drug', 'Energy Drink', 'Booster']) {
+      const j = await call('user/inventory', { cat, limit: 250 });
+      for (const i of (j.inventory && j.inventory.items) || []) if (!i.faction_owned) inv[i.id] = (inv[i.id] || 0) + i.amount;
+    }
+    return inv;
+  });
+}
+async function todayLog() {
+  const from = Math.floor(nextReset(Date.now()) / 1000) - 86400;
+  return cached('log', 5 * 60000, async () => ((await call('user/log', { from, limit: 100 })).log || []).map(l => ({ t: l.timestamp, a: l.details.title, c: l.details.category })));
+}
+const FATAL = { 2: 'Torn doesn\u2019t recognise that key. Check it, or make a new one.', 10: 'Torn blocks API keys while you are in federal jail.', 13: 'Torn has switched this key off because the account was inactive. Log in to Torn, then try again.', 18: 'This key is paused. Turn it back on in Torn\u2019s settings.' };
+const SOFT = { 5: 'Torn\u2019s limit of 100 calls a minute was reached. Trying again shortly.', 8: 'Torn has blocked this network for a short time. Try again later.', 9: 'Torn\u2019s API is switched off right now. Trying again shortly.', 16: 'This key can\u2019t read part of your account. Use a Limited or Full key.', 17: 'Torn had a problem answering. Trying again shortly.' };
+
+async function refresh(first) {
+  if (demo) { D = demoData(Date.now()); finishGlobals(); err = ''; render(); return true; }
+  if (!key || busy || (stopped && !first)) return false;
+  busy = true; const me = ++run; paintTop();
+  try {
+    const info = await cached('info', 24 * HOUR, async () => (await call('key/info', {})).info);
+    const user = await call('user', { selections: allowed(info).join(',') }), t = Date.now();
+    if (me !== run) return false;
+    if (user.organizedCrime && user.organizedCrime.error) user.organizedCrime = null;
+    D = { t, user, g: (D && D.g) || {}, inv: D && D.inv, log: D && D.log, key: info.access || {} };
+    err = ''; stopped = false; snapshot(); render();
+    const g = await globals(); if (me !== run) return false; D.g = g; render();
+    const access = info.access || {}, can = s => !info.selections || !info.selections.user || info.selections.user.includes(s);
+    if (can('inventory')) try { const v = await inventory(); if (me !== run) return false; D.inv = v; } catch (e) { /* advice still works without it */ }
+    if (access.level >= 4 || /full/i.test(access.type || '')) try { const v = await todayLog(); if (me !== run) return false; D.log = v; } catch (e) { /* optional */ }
+    render(); return true;
+  } catch (e) {
+    if (me !== run) return false;
+    err = FATAL[e.code] || SOFT[e.code] || e.message || 'Something went wrong.';
+    // Torn asks tools to stop using keys that are refused.
+    if (FATAL[e.code]) stopped = true;
+    render(); return false;
+  } finally { if (me === run) { busy = false; paintTop(); } }
+}
+function finishGlobals() { D.g.byName = Object.fromEntries((D.g.items || []).map(i => [i.name.toLowerCase(), i])); }
+function schedule() { clearInterval(timer); timer = setInterval(() => { if (!document.hidden && key && !demo && D && Date.now() - D.t > 60000) refresh(); else if (!document.hidden && !document.querySelector('dialog[open]')) tick(); }, 15000); }
+function snapshot() {
+  const u = D.user, d = new Date().toISOString().slice(0, 10), h = store.get('history', []), row = { d, level: u.profile && u.profile.level };
+  if (u.battlestats) for (const s of STATS) row[s] = u.battlestats[s].value;
+  if (u.networth) row.net = u.networth.total;
+  const i = h.findIndex(x => x.d === d); if (i >= 0) h[i] = row; else h.push(row);
+  store.set('history', h.slice(-400));
+}
+
+// ---- Rendering ----
+const go = url => esc(set.open === 'pda' && /^https:\/\/www\.torn\.com/.test(url) ? url.replace('https://', 'tornpda://') : url);
+const link = (url, text, cls) => `<a class="${cls || ''}" href="${go(url)}" ${set.open === 'pda' && /torn\.com/.test(url) ? '' : 'target="_blank"'} rel="noopener noreferrer">${text}</a>`;
+const clock = at => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const hidden = () => { const h = store.get('snooze', {}), n = Date.now(); for (const k in h) if (h[k] <= n) delete h[k]; return h; };
+const buttons = a => `<div class="acts">${link(a.url, esc(a.btn), 'btn')}${a.alt ? link(a.alt[1], esc(a.alt[0]), 'btn ghost') : ''}</div><div class="snz"><button data-snooze="${a.id}" data-for="hour">Hide for 1 hour</button><button data-snooze="${a.id}" data-for="day">Hide today</button></div>`;
+
+function viewNow(now) {
+  const r = advise(D, set, now), snz = hidden(), list = r.now.filter(a => !snz[a.id]), later = r.later.filter(a => !snz[a.id]), top = list[0], hid = r.now.concat(r.later).filter(a => snz[a.id]).length;
+  const P = r.place, away = P.state === 'Traveling' ? `Flying to ${P.country}, landing in ${span(P.until - now)}` : '';
+  const hero = top ? `<section class="hero"><p class="dir">${away ? esc(away) : 'Do this next'}</p><h1>${esc(top.title)}</h1><p>${esc(top.why)}</p>${buttons(top)}</section>`
+    : `<section class="hero calm"><p class="dir">${esc(away || 'All clear')}</p><h1>${away ? 'Nothing to do until you land' : 'Nothing needs you right now'}</h1><p>${(x => x ? `Next up: ${esc(x.what.toLowerCase())} in ${span(x.at - now)}.` : '')(upcoming(D, set, now)[0])}</p></section>`;
+  const row = a => `<li><details><summary><b>${esc(a.title)}</b></summary><p>${esc(a.why)}</p><div class="snz"><button data-snooze="${a.id}" data-for="hour">Hide for 1 hour</button><button data-snooze="${a.id}" data-for="day">Hide today</button>${a.alt ? link(a.alt[1], esc(a.alt[0])) : ''}</div></details>${link(a.url, 'Go', 'go')}</li>`.replace('class="go"', `class="go" aria-label="${esc(a.btn)}"`);
+  const BL = [['energy', 'Energy', URLS.gym], ['nerve', 'Nerve', URLS.crimes], ['happy', 'Happy', URLS.properties], ['life', 'Life', URLS.medical]];
+  const bars = BL.map(([k, n, l]) => { const b = r.bars[k]; return b ? `<a class="bar ${k}" href="${go(l)}" target="_blank" rel="noopener noreferrer"><span>${n}</span><b>${num(b.cur)}<i> / ${num(b.max)}</i></b><em><u style="width:${Math.min(100, b.cur / b.max * 100)}%"></u></em><small>${b.cur >= b.max ? 'Full' : 'Full in ' + span(b.fullAt - now)}</small></a>` : ''; }).join('');
+  const cds = [['drug', 'Drug', URLS.drugs], ['booster', 'Booster', URLS.boosters], ['medical', 'Medical', URLS.medical]].filter(x => r.cd[x[0]] != null).map(([k, n, l]) => link(l, `<span>${n}</span><b>${r.cd[k] ? span(r.cd[k]) : 'Clear'}</b>`, r.cd[k] ? '' : 'ok')).join('');
+  const up = upcoming(D, set, now).slice(0, 9).map(x => `<li><time>${x.at - now > 72e6 ? new Date(x.at).toLocaleDateString([], { weekday: 'short', day: 'numeric' }) : clock(x.at)}</time>${link(x.url, esc(x.what))}<span>${span(x.at - now)}</span></li>`).join('');
+  return `<div class="two now"><div>${hero}${list.length > 1 ? `<section><h2>Then</h2><ol class="then">${list.slice(1, 7).map(row).join('')}</ol>${list.length > 7 ? `<details class="more" id="more" ${moreOpen ? 'open' : ''}><summary>${plural(list.length - 7, 'smaller thing')}</summary><ol class="then">${list.slice(7).map(row).join('')}</ol></details>` : ''}</section>` : ''}${later.length ? `<section><h2>${P.state === 'Traveling' || P.state === 'Abroad' ? 'When you are back in Torn' : 'When you are out'}</h2><ol class="then dim">${later.map(row).join('')}</ol></section>` : ''}${hid ? `<p class="hid"><button data-act="unhide">Show ${plural(hid, 'hidden item')}</button></p>` : ''}</div>
+  <div><section class="status"><div class="bars">${bars}</div>${cds ? `<div class="cds">${cds}</div>` : ''}</section>${checklist(r, now)}<section><h2>Coming up</h2><ol class="up">${up}</ol></section></div></div>`;
+}
+const BASE_TASKS = [{ id: 'wheel', t: 'Spin the wheel', url: URLS.wheel }, { id: 'city', t: 'Pick up items on the city map', url: URLS.city }, { id: 'shops', t: 'Buy up to 100 city shop items to resell', url: URLS.bits }];
+function checklist(r, now) {
+  const day = new Date(now).toISOString().slice(0, 10), u = D.user, saved = store.get('ticks', {}), ticks = saved.day === day ? saved.done : {}, auto = [];
+  if (u.refills) { if (set.points) auto.push([u.refills.energy, 'Energy refill', URLS.points], [u.refills.nerve, 'Nerve refill', URLS.points]); }
+  if (r.cd.drug != null && set.drugs && u.profile && u.profile.level >= 15) auto.push([r.cd.drug > 0, 'Drug cooldown running', URLS.drugs]);
+  if (u.education) auto.push([u.education.current && u.education.current.until * 1000 > now, 'Course running', URLS.edu]);
+  if ('organizedCrime' in u && u.faction) auto.push([u.organizedCrime, 'In an organized crime', URLS.oc]);
+  const own = store.get('tasks', []), tasks = BASE_TASKS.concat(own);
+  const n = auto.filter(a => a[0]).length + tasks.filter(t => ticks[t.id]).length;
+  return `<section><h2>Today <small>${n} of ${auto.length + tasks.length} done, resets in ${span(r.reset)}</small></h2><ul class="checks">${auto.map(a => `<li class="${a[0] ? 'done' : ''}"><i aria-label="${a[0] ? 'Done' : 'Not done'}">${a[0] ? '\u2713' : ''}</i>${link(a[2], esc(a[1]))}</li>`).join('')}${tasks.map(t => `<li class="${ticks[t.id] ? 'done' : ''}"><input type="checkbox" id="tick-${esc(t.id)}" data-tick="${esc(t.id)}" ${ticks[t.id] ? 'checked' : ''} aria-label="${esc(t.t)}">${t.url ? link(t.url, esc(t.t)) : `<label for="tick-${esc(t.id)}">${esc(t.t)}</label>`}${t.own ? `<button class="x" data-deltask="${esc(t.id)}" aria-label="Remove ${esc(t.t)}">Remove</button>` : ''}</li>`).join('')}</ul><form id="taskform"><input id="newtask" maxlength="80" placeholder="Add your own daily task" aria-label="New daily task"><button class="btn small">Add</button></form></section>`;
+}
+function viewProgress(now) {
+  const u = D.user, g = D.g, gp = gymPlan(u, g, set), ed = eduPlan(u, g), ms = milestones(D, set), hist = demo ? [] : store.get('history', []), out = [];
+  const week = hist.filter(h => (Date.parse(new Date(now).toISOString().slice(0, 10)) - Date.parse(h.d)) / 864e5 >= 7).pop() || hist[0], today = hist[hist.length - 1], days = week && today ? Math.round((Date.parse(today.d) - Date.parse(week.d)) / 864e5) : 0;
+  const delta = (k, f) => days ? `<small>${today[k] - week[k] >= 0 ? '+' : ''}${f(today[k] - week[k])} in ${plural(days, 'day')}</small>` : '';
+  const tot = u.battlestats ? STATS.reduce((a, s) => a + u.battlestats[s].value, 0) : null;
+  if (days && tot != null) { today.tot = STATS.reduce((a, s) => a + (today[s] || 0), 0); week.tot = STATS.reduce((a, s) => a + (week[s] || 0), 0); }
+  out.push(`<section class="figs">${[u.profile && ['Level', num(u.profile.level), delta('level', num)], tot != null && ['Battle stats', num(tot), delta('tot', num)], u.networth && ['Networth', money(u.networth.total), delta('net', money)], u.merits && ['Merits to spend', num(u.merits.available), '']].filter(Boolean).map(f => `<div><span>${f[0]}</span><b>${f[1]}</b>${f[2]}</div>`).join('')}</section>`);
+  if (!demo && !days) out.push('<p class="note">Changes over time appear here from tomorrow. This page saves one reading a day on this device.</p>');
+  const nextUp = ms.filter(m => !m.done);
+  out.push(`<div class="two"><div><section><h2>Your path</h2><ol class="path">${ms.map(m => `<li class="${m.done ? 'done' : m === nextUp[0] ? 'cur' : ''}"><i>${m.done ? '\u2713' : ''}</i><div>${link(m.url, esc(m.t))}${m.done ? '' : `<p>${esc(m.d)}</p>`}</div></li>`).join('')}</ol></section></div><div>`);
+  if (gp) out.push(`<section><h2>Gym</h2>${gp.pick ? `<p>Train <b>${gp.pick.stat}</b> next, at ${esc(gp.pick.best.name)}. Your target split is in Settings.</p>` : ''}<div class="split">${gp.rows.map(r => `<div class="${gp.pick && r.stat === gp.pick.stat ? 'pick' : ''}"><span>${cap(r.stat)}</span><b>${num(r.value)}</b><em><u style="width:${Math.min(100, r.have * 200)}%"></u><s style="left:${Math.min(100, r.want * 200)}%"></s></em><small>${Math.round(r.have * 100)}% now, ${Math.round(r.want * 100)}% target${r.best ? '. Best gym: ' + esc(r.best.name) : ''}</small></div>`).join('')}</div>${gp.next ? `<p>Next gym to unlock: <b>${esc(gp.next.name)}</b>, ${money(gp.next.cost)}.</p>` : ''}${link(URLS.gym, 'Open the gym', 'btn small')}</section>`);
+  if (ed) out.push(`<section><h2>Education</h2><p>${ed.done} of ${ed.total} courses done.${ed.cur ? ` ${esc(ed.cur.name)} finishes in ${span(ed.until - now)}.` : ''}</p>${ed.open.length ? `<h3>Good next courses</h3><ul class="lines">${ed.open.slice(0, 5).map(x => `<li><b>${esc(x.name)}</b><span>${span(x.duration * 1000)}</span><p>${esc((x.rewards && x.rewards.effect) || x.group)}</p></li>`).join('')}</ul>` : ''}${link(URLS.edu, 'Open education', 'btn small')}</section>`);
+  if (u.workstats) out.push(`<section><h2>Work</h2><p>${u.job ? esc(`${u.job.position}, ${u.job.name}`) : 'No job yet.'}</p><p>Manual labor ${num(u.workstats.manual_labor)}, intelligence ${num(u.workstats.intelligence)}, endurance ${num(u.workstats.endurance)}.</p>${link(URLS.jobs, 'Open your job', 'btn small')}</section>`);
+  if (D.log) { const by = {}; D.log.forEach(l => by[l.c] = (by[l.c] || 0) + 1); out.push(`<section><h2>Today\u2019s activity</h2><p>${Object.entries(by).sort((a, b) => b[1] - a[1]).slice(0, 8).map(x => `${esc(x[0])} ${x[1]}`).join(', ') || 'Nothing logged yet today.'}</p><ol class="up">${D.log.slice(0, 12).map(l => `<li><time>${clock(l.t * 1000)}</time><span class="grow">${esc(l.a)}</span></li>`).join('')}</ol></section>`); }
+  return out.join('') + '</div></div>';
+}
+function viewMoney() {
+  const u = D.user, g = D.g, t = travelPlan(g, set), sp = stockPlan(u, g), mu = museumPlan(g, D.inv), out = [];
+  const lvl = u.profile ? u.profile.level : 0;
+  out.push(`<div class="two"><div><section><h2>Best trips</h2><p>${lvl && lvl < 15 ? 'Travel opens at level 15. ' : ''}Profit with ${plural(+set.capacity || 10, 'item')}, ${esc(set.method.toLowerCase())} flights, at today\u2019s market value. Torn\u2019s API has no overseas stock levels, so check stock first.</p><div class="acts">${link(URLS.travelStock, 'Check stock', 'btn small')}${link(URLS.travel, 'Open travel', 'btn small ghost')}</div>${t.length ? `<ol class="trips">${t.map(x => `<li><b>${esc(x.country)}</b><b class="r">${money(x.hourly)}/h</b><p>${x.goods.slice(0, 3).map(i => `${esc(i.name)} +${money(i.gain)}`).join(', ')}</p><small>${span(x.trip * 6e4)} return, ${money(x.profit)} a trip, bring ${money(x.cash)}</small></li>`).join('')}</ol>` : '<p>Waiting for item prices.</p>'}</section></div><div>`);
+  if (u.money) out.push(`<section><h2>Cash</h2><ul class="kv"><li><span>Wallet</span><b>${money(u.money.wallet)}</b></li><li><span>Vault</span><b>${money(u.money.vault)}</b></li><li><span>Bank</span><b>${u.money.city_bank ? money(u.money.city_bank.amount) : 'Nothing invested'}</b></li><li><span>Points</span><b>${num(u.money.points)}</b></li></ul><div class="acts">${link(URLS.vault, 'Vault', 'btn small')}${link(URLS.bank, 'Bank', 'btn small ghost')}</div></section>`);
+  const priced = sp.filter(s => s.roi).sort((a, b) => b.roi - a.roi), rest = sp.filter(s => !s.roi && !s.done);
+  if (sp.length) out.push(`<section><h2>Stock benefits</h2><p>Yearly return on the next block, from today\u2019s share price and item values. Benefits that have no market value are listed underneath.</p><ol class="trips">${priced.slice(0, 12).map(s => `<li><b>${esc(s.acr)}${s.inc ? `, ${plural(s.inc, 'block')} owned` : ''}</b><b class="r">${s.roi.toFixed(1)}%</b><p>${esc(s.desc)} every ${plural(s.freq, 'day')}</p><small>${s.ready ? 'Ready to collect now' : `${money(s.cost)} to reach the next block`}</small></li>`).join('')}</ol>${rest.length ? `<details class="more"><summary>${plural(rest.length, 'other benefit')}</summary><ul class="lines">${rest.map(s => `<li><b>${esc(s.acr)}</b><span>${money(s.cost)}</span><p>${esc(s.desc)}</p></li>`).join('')}</ul></details>` : ''}${link(URLS.stocks, 'Open stocks', 'btn small')}</section>`);
+  if (mu.length) out.push(`<section><h2>Museum sets</h2>${mu.map(m => `<p><b>${esc(m.name)}</b>: ${m.sets ? `${plural(m.sets, 'complete set')}, worth ${num(m.sets * m.points)} points.` : `${m.owned} of ${m.size} types.`} ${m.miss.length ? `${m.sets ? 'For another, get' : 'Missing'} ${m.miss.slice(0, 6).map(x => link(URLS.market + '#/market/view=search&itemID=' + x.id, esc(x.name))).join(', ')}${m.miss.length > 6 ? ` and ${m.miss.length - 6} more` : ''}.` : ''}</p>`).join('')}${link(URLS.museum, 'Open the museum', 'btn small')}</section>`);
+  return out.join('') + '</div></div>';
+}
+const LINKS = [
+  ['Every day', [['Gym', URLS.gym], ['Crimes', URLS.crimes], ['Items', URLS.items], ['Points', URLS.points], ['Missions', URLS.missions], ['Travel', URLS.travel], ['Events', URLS.events], ['Messages', URLS.messages]]],
+  ['Growth', [['Education', URLS.edu], ['Job', URLS.jobs], ['Merits and awards', URLS.awards], ['Properties', URLS.properties], ['Raceway', URLS.racing], ['Hall of fame', URLS.hof], ['Calendar', URLS.calendar], ['Church', URLS.church]]],
+  ['Money', [['Item market', URLS.market], ['Bazaar', URLS.bazaar], ['Auction house', URLS.auction], ['Points market', URLS.pmarket], ['Stocks', URLS.stocks], ['Bank', URLS.bank], ['Vault', URLS.vault], ['Trades', URLS.trade], ['Museum', URLS.museum], ['Company list', URLS.joblist]]],
+  ['Faction and fights', [['Your faction', URLS.factions + '?step=your'], ['Organized crimes', URLS.oc], ['Armoury', URLS.armoury], ['Chain', URLS.chain], ['Bounties', URLS.bounties], ['Hospital', URLS.hospital], ['Jail', URLS.jail], ['Leveling targets', URLS.targets]]],
+  ['City', [['City map', URLS.city], ['Bits \u2019n\u2019 Bobs', URLS.bits], ['Dump', URLS.dump], ['Wheels', URLS.wheel], ['Estate agents', URLS.estate], ['Newspaper', URLS.newspaper], ['Computer', URLS.pc], ['Forums', URLS.forums]]],
+];
+const viewLinks = () => `<div class="groups">${LINKS.map(([h, l]) => `<section><h2>${h}</h2><div class="grid">${l.map(x => link(x[1], esc(x[0]))).join('')}</div></section>`).join('')}</div>`;
+function toolList() {
+  const q = ($('toolq') ? $('toolq').value : '').trim().toLowerCase(), m = TOOLS.filter(t => (toolCat < 0 || t[4] === toolCat) && (!q || t.slice(0, 3).join(' ').toLowerCase().includes(q)));
+  return m.length ? TOOL_CATS.map((c, i) => { const l = m.filter(t => t[4] === i); return l.length ? `<section><h2>${c}</h2><ul class="tools">${l.map(t => `<li>${link(t[3], esc(t[0]))}<small>${esc(t[1])}</small><p>${esc(t[2])}</p></li>`).join('')}</ul></section>` : ''; }).join('') : '<p>No tool matches. Try a shorter word, or search Torn Index.</p>';
+}
+const viewTools = () => `<section class="toolhead"><h1>${TOOLS.length} Torn tools</h1><p>Made by other players. Nothing here is checked by Torn, so read a script\u2019s thread before you install it, and give each service its own key with the lowest access it accepts. That way you can delete one without breaking the rest.</p><input id="toolq" type="search" placeholder="Search tools" aria-label="Search tools"><div class="chips"><button data-cat="-1" aria-pressed="${toolCat < 0}">All</button>${TOOL_CATS.map((c, i) => `<button data-cat="${i}" aria-pressed="${toolCat === i}">${c}</button>`).join('')}</div></section><div id="toollist">${toolList()}</div>`;
+
+const keyUrl = (type) => `https://www.torn.com/preferences.php#tab=api?step=addNewKey&title=NextMove&type=${type}`;
+const TERMS = `<div class="scroll"><table class="stack"><thead><tr><th>Question</th><th>Answer</th></tr></thead><tbody><tr><td>Data storage</td><td>Only in this browser, until you remove the key</td></tr><tr><td>Data sharing</td><td>Nobody</td></tr><tr><td>Purpose of use</td><td>Personal account advice</td></tr><tr><td>Key storage and sharing</td><td>Kept in this browser, sent only to api.torn.com</td></tr><tr><td>Key access level</td><td>Limited or Full. Full adds today\u2019s activity log</td></tr></tbody></table></div>`;
+function viewSetup() {
+  return `<div class="setup"><section class="hero"><p class="dir">Torn helper</p><h1>See what to do next in Torn</h1><p>Connect your account once. This page reads it, ranks what is worth doing, and links you straight to the right Torn page. You make every move yourself.</p></section>
+  <section><h2>Connect your account</h2><ol class="steps"><li>${link(keyUrl(4), 'Create a Full Access key in Torn')}, or ${link(keyUrl(3), 'a Limited key')} if you don\u2019t need the activity log.</li><li>Copy the 16 characters and paste them here.</li></ol><form id="keyform"><label for="keyin">Torn API key</label><input id="keyin" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40"><button class="btn">Connect</button></form><p id="keyerr" class="err" role="alert">${esc(err)}</p><p>Enter your key here only. Never paste it into a chat, and never give anyone your Torn password.</p><button class="btn ghost" data-act="demo">Try it with a sample account</button></section>
+  <section><h2>How your key is used</h2>${TERMS}<p>API keys are read-only. No tool can train, attack or spend with one.</p></section></div>`;
+}
+function openSettings() {
+  const o = (v, list) => list.map(x => `<option value="${esc(x[0])}" ${String(v) === String(x[0]) ? 'selected' : ''}>${esc(x[1])}</option>`).join(''), ck = (id, t) => `<label class="ck"><input type="checkbox" id="set-${id}" ${set[id] ? 'checked' : ''}>${t}</label>`;
+  $('dlg').innerHTML = `<form method="dialog" id="setform"><h2>Settings</h2>
+  <label for="set-goal">What matters most to you</label><select id="set-goal">${o(set.goal, [['balanced', 'A bit of everything'], ['level', 'Levelling up'], ['stats', 'Battle stats'], ['money', 'Money']])}</select>
+  <label for="set-open">Open Torn links in</label><select id="set-open">${o(set.open, [['web', 'Browser'], ['pda', 'Torn PDA app']])}</select>
+  <fieldset><legend>Suggest</legend>${ck('drugs', 'Xanax when the drug cooldown is clear')}${ck('points', 'Daily refills with points')}${ck('race', 'Racing')}${ck('stacking', 'I\u2019m saving energy for a happy jump (hides energy advice)')}</fieldset>
+  <label for="set-cashLimit">Warn when my wallet reaches ($)</label><input id="set-cashLimit" type="number" inputmode="numeric" min="0" step="1000" value="${esc(set.cashLimit)}">
+  <fieldset><legend>Travel</legend><label for="set-method">Flight type</label><select id="set-method">${o(set.method, Object.keys(METHODS).map(m => [m, m]))}</select><label for="set-capacity">Items I can carry</label><input id="set-capacity" type="number" inputmode="numeric" min="1" max="100" value="${esc(set.capacity)}"></fieldset>
+  <fieldset><legend>Target stat split (%)</legend><div class="four">${STATS.map(s => `<label for="split-${s}">${cap(s)}<input id="split-${s}" type="number" inputmode="numeric" min="0" max="100" value="${esc(set.split[s])}"></label>`).join('')}</div><div class="snz"><button type="button" data-split="25,25,25,25">Balanced</button><button type="button" data-split="20,30,20,30">Defense and dexterity</button><button type="button" data-split="30,20,30,20">Strength and speed</button></div></fieldset>
+  <div class="acts"><button class="btn" value="save">Save</button><button class="btn ghost" value="cancel" formnovalidate>Cancel</button></div>
+  ${key ? `<hr><p>Connected with a ${esc((D && D.key && D.key.type) || 'Torn')} key ending ${esc(key.slice(-3))}.</p><button type="button" class="btn ghost" data-act="forget">Remove key and saved data</button>` : ''}
+  <hr><h3>How your key is used</h3>${TERMS}<p>This is a fan-made page. It isn\u2019t made or endorsed by Torn.</p></form>`;
+  $('dlg').showModal();
+}
+function saveSettings() {
+  const n = id => Number($(id).value);
+  set = { goal: $('set-goal').value, open: $('set-open').value, method: $('set-method').value, cashLimit: Math.max(0, n('set-cashLimit')), capacity: Math.min(100, Math.max(1, Math.round(n('set-capacity')) || 10)), split: Object.fromEntries(STATS.map(s => [s, Math.max(0, n('split-' + s))])) };
+  for (const k of ['drugs', 'points', 'race', 'stacking']) set[k] = $('set-' + k).checked;
+  if (!STATS.some(s => set.split[s])) set.split = { ...DEFAULTS.split };
+  store.set('settings', set); render();
+}
+function paintTop() {
+  const u = D && D.user, p = u && u.profile;
+  $('who').innerHTML = p ? `<b>${esc(p.name)}</b><span>Level ${num(p.level)}${D.t && !demo ? `, updated ${clock(D.t)}` : ''}</span>` : '<b>Next Move</b><span>Torn helper</span>';
+  $('refresh').hidden = !key || demo; $('refresh').disabled = busy; $('refresh').textContent = busy ? 'Updating' : 'Refresh'; $('gear').hidden = !D;
+}
+function render() {
+  paintTop();
+  const show = D || demo, main = $('main'), now = Date.now();
+  $('nav').hidden = !show;
+  document.querySelectorAll('#nav button').forEach(b => b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'));
+  $('banner').innerHTML = PREVIEW ? '<p>Preview with a made-up account. Your live version connects to Torn.</p>' : demo ? `<p>This is a made-up account. <button data-act="exitdemo">Connect yours</button></p>` : show && err ? `<p class="bad">${esc(err)} ${stopped ? '<button data-act="forget">Enter a new key</button>' : ''}</p>` : show && D.g && D.g.failed ? '<p>Some Torn data didn\u2019t load, so a few suggestions may be missing.</p>' : '';
+  if (!show) { main.innerHTML = key && !err ? '<p class="wait">Reading your account\u2026</p>' : viewSetup(); return; }
+  if (!D) return;
+  const typed = $('newtask') ? $('newtask').value : '', q = $('toolq') ? $('toolq').value : '', f = document.activeElement && document.activeElement.id, open = [...document.querySelectorAll('.then details[open] [data-snooze]')].map(b => b.dataset.snooze);
+  main.innerHTML = { now: viewNow, progress: viewProgress, money: viewMoney, links: viewLinks, tools: viewTools }[tab](now);
+  if ($('newtask')) $('newtask').value = typed;
+  if ($('toolq') && q) { $('toolq').value = q; $('toollist').innerHTML = toolList(); }
+  open.forEach(id => { const b = main.querySelector(`.then [data-snooze="${id}"]`); if (b) b.closest('details').open = true; });
+  if (/^(newtask|toolq)$/.test(f || '') && $(f)) $(f).focus();
+}
+function tick() { if (D && tab === 'now') render(); }
+function forget() { run++; busy = false; ['key', 'c.info', 'c.inv', 'c.log', 'history', 'ticks', 'snooze', 'tasks'].forEach(store.del); key = null; D = null; err = ''; stopped = false; demo = false; if ($('dlg').open) $('dlg').close(); render(); scrollTo(0, 0); }
+
+document.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return; const d = b.dataset;
+  if (d.tab) { tab = d.tab; render(); scrollTo(0, 0); }
+  else if (d.snooze) { const h = hidden(); h[d.snooze] = d.for === 'day' ? nextReset(Date.now()) : Date.now() + HOUR; store.set('snooze', h); render(); }
+  else if (d.cat) { toolCat = +d.cat; document.querySelectorAll('[data-cat]').forEach(x => x.setAttribute('aria-pressed', x === b)); $('toollist').innerHTML = toolList(); }
+  else if (d.split) d.split.split(',').forEach((v, i) => $('split-' + STATS[i]).value = v);
+  else if (d.deltask) { store.set('tasks', store.get('tasks', []).filter(t => t.id !== d.deltask)); render(); }
+  else if (d.act === 'unhide') { store.set('snooze', {}); render(); }
+  else if (d.act === 'demo') { demo = true; err = ''; tab = 'now'; refresh(); scrollTo(0, 0); }
+  else if (d.act === 'exitdemo') { demo = false; D = null; render(); scrollTo(0, 0); }
+  else if (d.act === 'forget') { if (b.closest('dialog') && !b.dataset.sure) { b.dataset.sure = 1; b.textContent = 'Tap again to remove everything'; } else forget(); }
+  else if (b.id === 'refresh') refresh();
+  else if (b.id === 'gear') openSettings();
+});
+document.addEventListener('change', e => { const id = e.target.dataset && e.target.dataset.tick; if (!id) return; const day = new Date().toISOString().slice(0, 10), s = store.get('ticks', {}), done = s.day === day ? s.done : {}; if (e.target.checked) done[id] = 1; else delete done[id]; store.set('ticks', { day, done }); render(); });
+document.addEventListener('toggle', e => { if (e.target.id === 'more') moreOpen = e.target.open; }, true);
+document.addEventListener('input', e => { if (e.target.id === 'toolq') $('toollist').innerHTML = toolList(); });
+document.addEventListener('submit', async e => {
+  if (e.target.id === 'setform') { if (e.submitter && e.submitter.value === 'save') saveSettings(); return; }
+  e.preventDefault();
+  if (e.target.id === 'taskform') { const t = $('newtask').value.trim(); if (t) { store.set('tasks', store.get('tasks', []).concat({ id: 'own' + Date.now(), t, own: 1 })); $('newtask').value = ''; render(); } }
+  if (e.target.id === 'keyform') {
+    const k = $('keyin').value.trim();
+    if (!/^[A-Za-z0-9]{16}$/.test(k)) { $('keyerr').textContent = 'A Torn key is 16 letters and numbers. Check that you copied all of it.'; return; }
+    ['c.info', 'c.inv', 'c.log'].forEach(store.del); key = k; err = ''; render();
+    if (await refresh(true)) store.set('key', k); else if (!D) { key = null; render(); }
+  }
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden && key && !demo && D && Date.now() - D.t > 30000) refresh(); });
+$('dlg').addEventListener('click', e => { if (e.target === $('dlg')) $('dlg').close(); });
+render(); if (key || demo) refresh(true); schedule();
+if (!PREVIEW && 'serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
