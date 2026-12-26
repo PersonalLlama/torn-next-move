@@ -8,6 +8,10 @@ Fan-made. Not made or endorsed by Torn.
 
 You type the key into the page. It is stored only in that browser and sent only to `api.torn.com`. Never commit a key to this repository.
 
+## Money advisor
+
+The Money page compares the city bank, the Cayman bank and stock blocks, then lists what to move. The idea comes from [The Brain Portfolio Advisor](https://greasyfork.org/en/scripts/588859-the-brain-portfolio-advisor) by hawkmanw (MIT). No code was copied.
+
 ## Layout
 
 - `docs/` is the finished website: plain files with relative links, so any static host can serve it.

@@ -42,6 +42,7 @@ async function globals() {
       const a = {}; for (const s of i.value.shops || []) if (s.country && s.country !== 'Torn' && s.buy_price) a[s.country] = s.buy_price;
       const o = { id: i.id, name: i.name, type: i.type, price: i.value.market_price }; if (Object.keys(a).length) o.abroad = a; return o;
     })).then(v => g.items = v),
+    cached('bank', 3 * HOUR, async () => (await call('torn/bank', {})).bank.map(b => ({ days: b.days, rate: b.rate }))).then(v => g.bank = v),
     cached('point', HOUR, async () => { const p = (await call('market/pointsmarket', {})).pointsmarket; return p && p.length ? Math.min(...p.map(x => x.cost)) : null; }).then(v => g.point = v),
   ];
   const res = await Promise.allSettled(jobs);
@@ -168,11 +169,25 @@ function viewProgress(now) {
   if (D.log) { const by = {}; D.log.forEach(l => by[l.c] = (by[l.c] || 0) + 1); out.push(`<section><h2>Today\u2019s activity</h2><p>${Object.entries(by).sort((a, b) => b[1] - a[1]).slice(0, 8).map(x => `${esc(x[0])} ${x[1]}`).join(', ') || 'Nothing logged yet today.'}</p><ol class="up">${D.log.slice(0, 12).map(l => `<li><time>${clock(l.t * 1000)}</time><span class="grow">${esc(l.a)}</span></li>`).join('')}</ol></section>`); }
   return out.join('') + '</div></div>';
 }
+const pct = r => r == null ? 'Benefit' : r ? r.toFixed(1) + '%' : '0%';
+function viewAdvisor(p, u, fs) {
+  if (!u.money) return '';
+  if (!p) return `<section><h2>Make your money work</h2><p>Waiting for bank rates and share prices.</p></section>`;
+  const day = p.year / 365, notes = [];
+  if (p.left > fs.cashLimit) notes.push(`<p>${money(p.left)} has no better place right now. Keep it in the Cayman bank, which pays 0.5% a month.</p>${stepList([['Fly to the Cayman Islands.', URLS.travel, 'Travel'], ['Deposit it in the bank there.', URLS.home, 'Torn home']])}`);
+  if (p.bankUntil) notes.push(`<p>Your city bank investment ends in ${span(p.bankUntil - Date.now())}. The bank takes one investment at a time, so the plan updates then.</p>`);
+  if (p.target) notes.push(`<p><b>Save for ${esc(p.target.s.name)}.</b> You need ${money(p.target.short)} more for the next block. It would earn about ${pct(p.target.rate)} a year.</p>`);
+  if (p.wait) notes.push(`<p><b>Later:</b> after ${esc(p.wait.s.name)} pays out in ${plural(p.wait.days, 'day')}, selling its newest block could earn you about ${money(p.wait.gain / 365)} more a day elsewhere.</p>`);
+  return `<section class="advisor"><h2>Make your money work</h2><p>Earning about <b>${money(day)} a day</b> now, or ${pct(p.rate)} a year on ${money(p.total)}.</p>
+  ${p.moves.length && p.gain > 0 ? `<h3>Do this for about ${money(p.gain / 365)} more a day</h3>${stepList(p.steps)}` : '<h3>Nothing better to move right now</h3>'}${notes.join('')}</section>
+  <section><h2>Where your money is</h2><ul class="lines">${p.places.map(x => `<li><b>${link(x.url, esc(x.name))}</b><span>${money(x.amount)}</span><p>${x.rate == null ? '' : pct(x.rate) + ' a year. '}${esc(x.note)}.</p></li>`).join('')}</ul></section>
+  <section><h2>Best returns for you</h2><p>Bank rates include your merits. Stock rates use today\u2019s share and item prices, and share prices can fall.</p><ul class="lines">${p.options.slice(0, 10).map(o => `<li><b>${link(o.url, esc(o.name))}</b><span>${pct(o.rate)}</span>${o.cost ? `<p>${money(o.cost)} needed</p>` : ''}</li>`).join('')}</ul></section>`;
+}
 function viewMoney() {
   const fs = fit(D, set), have = owned(D), u = D.user, g = D.g, t = travelPlan(g, fs), sp = stockPlan(u, g), mu = museumPlan(g, D.inv), out = [];
   const lvl = u.profile ? u.profile.level : 0;
-  out.push(`<div class="two"><div><section><h2>Best trips</h2><p>${lvl && lvl < 15 ? 'Travel opens at level 15. ' : ''}Profit with ${plural(fs.capacity, 'item')}, ${esc(fs.method.toLowerCase())} flights, at today\u2019s market value. Torn\u2019s API has no overseas stock levels, so check stock first.</p><div class="acts">${link(URLS.travelStock, 'Check stock', 'btn small')}${link(URLS.travel, 'Open travel', 'btn small ghost')}</div>${t.length ? `<ol class="trips">${t.map(x => `<li><b>${esc(x.country)}</b><b class="r">${money(x.hourly)}/h</b><p>${x.goods.slice(0, 3).map(i => `${esc(i.name)} +${money(i.gain)}`).join(', ')}</p><small>${span(x.trip * 6e4)} return, ${money(x.profit)} a trip, bring ${money(x.cash)}</small>${how(tripSteps(x))}</li>`).join('')}</ol>` : '<p>Waiting for item prices.</p>'}</section></div><div>`);
-  if (u.money) out.push(`<section><h2>Cash</h2><ul class="kv"><li><span>Wallet</span><b>${money(u.money.wallet)}</b></li>${u.money.vault ? `<li><span>Vault</span><b>${money(u.money.vault)}</b></li>` : ''}<li><span>Cayman bank, 0.5% a month</span><b>${money(u.money.cayman_bank)}</b></li><li><span>Bank</span><b>${u.money.city_bank ? money(u.money.city_bank.amount) : 'Nothing invested'}</b></li><li><span>Points</span><b>${num(u.money.points)}</b></li></ul><div class="acts">${link(URLS.bank, 'Bank', 'btn small')}${u.money.vault ? link(URLS.vault, 'Vault', 'btn small ghost') : ''}</div></section>`);
+  const trips = `<section><h2>Best trips</h2><p>${lvl && lvl < 15 ? 'Travel opens at level 15. ' : ''}Profit with ${plural(fs.capacity, 'item')}, ${esc(fs.method.toLowerCase())} flights, at today\u2019s market value. Torn\u2019s API has no overseas stock levels, so check stock first.</p><div class="acts">${link(URLS.travelStock, 'Check stock', 'btn small')}${link(URLS.travel, 'Open travel', 'btn small ghost')}</div>${t.length ? `<ol class="trips">${t.map(x => `<li><b>${esc(x.country)}</b><b class="r">${money(x.hourly)}/h</b><p>${x.goods.slice(0, 3).map(i => `${esc(i.name)} +${money(i.gain)}`).join(', ')}</p><small>${span(x.trip * 6e4)} return, ${money(x.profit)} a trip, bring ${money(x.cash)}</small>${how(tripSteps(x))}</li>`).join('')}</ol>` : '<p>Waiting for item prices.</p>'}</section>`;
+  out.push(`<div class="two"><div>${viewAdvisor(moneyPlan(D, fs, Date.now()), u, fs)}</div><div>${trips}`);
   const priced = sp.filter(s => s.roi).sort((a, b) => b.roi - a.roi), rest = sp.filter(s => !s.roi && !s.done);
   if (sp.length) out.push(`<section><h2>Stock benefits</h2><p>Yearly return on the next block, from today\u2019s share price and item values. Benefits that have no market value are listed underneath.</p><ol class="trips">${priced.slice(0, 12).map(s => `<li><b>${esc(s.acr)}${s.inc ? `, ${plural(s.inc, 'block')} owned` : ''}</b><b class="r">${s.roi.toFixed(1)}%</b><p>${esc(s.desc)} every ${plural(s.freq, 'day')}</p><small>${s.ready ? 'Ready to collect now' : `${money(s.cost)} to reach the next block`}</small>${how(stockSteps(s, have.ticker))}</li>`).join('')}</ol>${rest.length ? `<details class="more"><summary>${plural(rest.length, 'other benefit')}</summary><ul class="lines">${rest.map(s => `<li><b>${esc(s.acr)}</b><span>${money(s.cost)}</span><p>${esc(s.desc)}</p>${how(stockSteps(s, have.ticker))}</li>`).join('')}</ul></details>` : ''}${link(URLS.stocks, 'Open stocks', 'btn small')}</section>`);
   if (mu.length) out.push(`<section><h2>Museum sets</h2>${mu.map(m => `<p><b>${esc(m.name)}</b>: ${m.sets ? `${plural(m.sets, 'complete set')}, worth ${num(m.sets * m.points)} points.` : `${m.owned} of ${m.size} types.`} ${m.miss.length ? `${m.sets ? 'For another, get' : 'Missing'} ${m.miss.slice(0, 6).map(x => link(URLS.market + '#/market/view=search&itemID=' + x.id, esc(x.name))).join(', ')}${m.miss.length > 6 ? ` and ${m.miss.length - 6} more` : ''}.` : ''}</p>`).join('')}${stepList([['Buy the missing items named above, or bring them back from trips.', URLS.market, 'Item market'], ['Open the museum and trade in each complete set.', URLS.museum, 'Museum'], ['Use the points, or sell them.', URLS.pmarket, 'Points market']])}</section>`);
@@ -208,6 +223,7 @@ function openSettings() {
   <label for="set-open">Open Torn links in</label><select id="set-open">${o(set.open, [['web', 'Browser'], ['pda', 'Torn PDA app']])}</select>
   <fieldset><legend>Suggest</legend>${ck('drugs', 'Xanax when the drug cooldown is clear')}${ck('points', 'Daily refills with points')}${ck('race', 'Racing')}${ck('stacking', 'I\u2019m saving energy for a happy jump (hides energy advice)')}</fieldset>
   <label for="set-cashLimit">Warn when my wallet goes over ($)</label><input id="set-cashLimit" type="number" inputmode="numeric" min="0" step="1000" value="${esc(set.cashLimit)}">
+  <label for="set-keep">Cash to leave out of the money plan ($)</label><input id="set-keep" type="number" inputmode="numeric" min="0" step="1000" value="${esc(set.keep)}">
   <fieldset><legend>Travel</legend><label for="set-method">Flight type</label><select id="set-method">${o(set.method, ['Auto', ...Object.keys(METHODS)].map(m => [m, m === 'Auto' ? 'Detect from my account' : m]))}</select><label for="set-capacity">Items I can carry (leave empty to detect)</label><input id="set-capacity" type="number" inputmode="numeric" min="1" max="100" value="${esc(set.capacity || '')}"></fieldset>
   <fieldset><legend>Target stat split (%)</legend><div class="four">${STATS.map(s => `<label for="split-${s}">${cap(s)}<input id="split-${s}" type="number" inputmode="numeric" min="0" max="100" value="${esc(set.split[s])}"></label>`).join('')}</div><div class="snz"><button type="button" data-split="25,25,25,25">Balanced</button><button type="button" data-split="20,30,20,30">Defense and dexterity</button><button type="button" data-split="30,20,30,20">Strength and speed</button></div></fieldset>
   <div class="acts"><button class="btn" value="save">Save</button><button class="btn ghost" value="cancel" formnovalidate>Cancel</button></div>
@@ -217,7 +233,7 @@ function openSettings() {
 }
 function saveSettings() {
   const n = id => Number($(id).value);
-  set = { v: 2, goal: $('set-goal').value, open: $('set-open').value, method: $('set-method').value, cashLimit: Math.max(0, n('set-cashLimit')), capacity: Math.min(100, Math.max(0, Math.round(n('set-capacity')) || 0)), split: Object.fromEntries(STATS.map(s => [s, Math.max(0, n('split-' + s))])) };
+  set = { v: 2, goal: $('set-goal').value, open: $('set-open').value, method: $('set-method').value, cashLimit: Math.max(0, n('set-cashLimit')), keep: Math.max(0, n('set-keep')), capacity: Math.min(100, Math.max(0, Math.round(n('set-capacity')) || 0)), split: Object.fromEntries(STATS.map(s => [s, Math.max(0, n('split-' + s))])) };
   for (const k of ['drugs', 'points', 'race', 'stacking']) set[k] = $('set-' + k).checked;
   if (!STATS.some(s => set.split[s])) set.split = { ...DEFAULTS.split };
   store.set('settings', set); render();

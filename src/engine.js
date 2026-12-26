@@ -22,7 +22,7 @@ const FLIGHTS = {
 };
 const METHODS = { Standard: 1, Airstrip: 0.7, 'Private jet (WLT)': 0.5, 'Business class': 0.3 };
 const DEFAULTS = {
-  goal: 'balanced', drugs: true, points: true, race: true, stacking: false, cashLimit: 1e7, capacity: 0, method: 'Auto',
+  goal: 'balanced', drugs: true, points: true, race: true, stacking: false, cashLimit: 1e7, keep: 1e6, capacity: 0, method: 'Auto',
   split: { strength: 25, defense: 25, speed: 25, dexterity: 25 }, open: 'web',
 };
 
@@ -132,7 +132,7 @@ function stockPlan(u, g) {
     const step = b.passive ? b.requirement : b.requirement * 2 ** inc;
     const missing = Math.max(0, needTotal - have), val = b.passive ? null : benefitValue(b.description, g);
     const done = b.passive && have >= b.requirement;
-    return { id: s.id, name: s.name, acr: s.acronym, desc: b.description, passive: b.passive, freq: b.frequency, inc, have, done, ready: !!(mine && mine.bonus.available),
+    return { id: s.id, name: s.name, acr: s.acronym, price: s.market.price, req: b.requirement, desc: b.description, passive: b.passive, freq: b.frequency, inc, have, done, ready: !!(mine && mine.bonus.available),
       need: missing, cost: missing * s.market.price, block: step * s.market.price, val, roi: val && b.frequency ? val / b.frequency * 365 / (step * s.market.price) * 100 : null, worth: have * s.market.price, daysLeft: mine && !mine.bonus.available && inc ? mine.bonus.frequency - mine.bonus.progress : null };
   });
 }
@@ -175,6 +175,96 @@ function eduPlan(u, g) {
   return { done: all.filter(x => done.has(x.id)).length, total: all.length, cur, until: u.education.current ? u.education.current.until * 1000 : null, open };
 }
 
+// ---- Money advisor: where every dollar sits, what it earns, and what to move ----
+const BANK_CAP = 2e9, CAYMAN = 6; // Cayman: 0.5% a month
+const term = d => d < 28 ? plural(Math.round(d / 7), 'week') : plural(Math.round(d / 30), 'month');
+// Bank rates with this account's Bank Interest merits (+5% each) and the TCI stock benefit (+10%).
+function bankTerms(u, g) {
+  const m = (g.merits || []).find(x => /^bank interest$/i.test(x.name)), up = m && u.merits && (u.merits.upgrades || []).find(x => x.id === m.id);
+  const bonus = (1 + 0.05 * (up ? up.level : 0)) * (stockPlan(u, g).some(s => s.acr === 'TCI' && s.done) ? 1.1 : 1);
+  return (g.bank || []).filter(b => b.rate > 0).map(b => ({ days: b.days, rate: b.rate * bonus })).sort((a, b) => b.rate - a.rate);
+}
+// Spends cash on the best return first. The bank takes one investment at a time.
+function allot(cash, sp, terms, bankFree, skip) {
+  const st = sp.filter(s => !s.passive && s.val && s.freq && !skip.has(s.id)).map(s => ({ s, inc: s.inc, have: s.have, year: s.val * 365 / s.freq })), top = terms[0], moves = [];
+  const next = x => { const need = Math.max(1, x.s.req * (2 ** (x.inc + 1) - 1) - x.have), cost = need * x.s.price; return { x, need, cost, rate: x.year / cost * 100 }; };
+  let left = cash, free = bankFree && !!top, target = null;
+  for (let i = 0; i < 20; i++) {
+    const all = st.map(next).sort((a, b) => b.rate - a.rate), buy = all.find(o => o.cost <= left);
+    if (free && left >= 1e5 && (!buy || top.rate >= buy.rate)) {
+      // Close to a better stock block? Then don't lock the money away for long.
+      const aim = all.filter(o => o.cost > left && o.rate > top.rate).sort((a, b) => a.cost - b.cost)[0], short = terms.find(t => t.days <= 14);
+      const t = aim && short && left >= aim.cost / 2 ? short : top, amount = Math.min(left, BANK_CAP);
+      moves.push({ kind: 'bank', amount, days: t.days, rate: t.rate, year: amount * t.rate / 100, short: t !== top }); left -= amount; free = false; continue;
+    }
+    if (!buy) break;
+    moves.push({ kind: 'stock', s: buy.x.s, need: buy.need, amount: buy.cost, rate: buy.rate, year: buy.x.year });
+    left -= buy.cost; buy.x.have += buy.need; buy.x.inc++;
+  }
+  const floor = top ? top.rate : CAYMAN;
+  target = st.map(next).filter(o => o.cost > left && o.rate > floor).sort((a, b) => a.cost - b.cost)[0] || null;
+  return { moves, left, year: moves.reduce((a, m) => a + m.year, 0), target: target && { s: target.x.s, need: target.need, cost: target.cost, rate: target.rate, short: target.cost - left } };
+}
+function moneyPlan(D, set, now) {
+  const u = D.user, g = D.g || {}, M = u.money;
+  if (!M || !g.bank || !g.stocks) return null;
+  const sp = stockPlan(u, g), terms = bankTerms(u, g), places = [], sources = [], later = [], skip = new Set(), lvl = u.profile ? u.profile.level : 0;
+  const cb = M.city_bank && M.city_bank.amount ? M.city_bank : null, matured = !!cb && cb.until * 1000 <= now, bankFree = !cb || matured, keep = Math.min(set.keep, M.wallet + (M.vault || 0));
+  const put = (name, amount, rate, note, url) => { if (amount > 0) places.push({ name, amount, rate, note, url }); };
+  put('Wallet', M.wallet, 0, 'Can be mugged', URLS.bank);
+  put('Vault', M.vault, 0, 'Safe, but earns nothing', URLS.vault);
+  const fm = M.faction ? M.faction.money : 0; put('Faction balance', fm, 0, 'Safe, but earns nothing', URLS.factions + '?step=your');
+  put('Cayman bank', M.cayman_bank, CAYMAN, 'No term, but you have to fly there', URLS.travel);
+  if (cb) put('City bank', cb.amount + (matured ? cb.profit || 0 : 0), matured ? 0 : cb.profit && cb.duration ? cb.profit / cb.amount * 365 / cb.duration * 100 : cb.interest_rate, matured ? 'Finished, so it earns nothing now' : `Locked for ${span(cb.until * 1000 - now)}`, URLS.bank);
+  let cash = Math.max(0, M.wallet + (M.vault || 0) - keep) + (matured ? cb.amount + (cb.profit || 0) : 0);
+  // Money that could move, with what it earns where it is now.
+  const cand = [];
+  if (fm > 0) cand.push({ kind: 'faction', amount: fm, year: 0 });
+  if (M.cayman_bank > 0 && (!lvl || lvl >= 15)) cand.push({ kind: 'cayman', amount: M.cayman_bank, year: M.cayman_bank * CAYMAN / 100 });
+  for (const s of sp.filter(x => x.have > 0)) {
+    const blocks = s.passive ? (s.done ? s.req : 0) : s.req * (2 ** s.inc - 1), spare = Math.max(0, s.have - blocks), year = s.val && s.freq ? s.val * 365 / s.freq : 0;
+    put(s.name, blocks * s.price, year ? year * s.inc / (blocks * s.price) * 100 : null, year ? `Pays ${s.desc}${s.inc > 1 ? ` \u00d7 ${s.inc}` : ''} every ${plural(s.freq, 'day')}` : `Held for: ${s.desc}`, stockUrl(s.id, 'owned'));
+    put(`${s.name}, spare shares`, spare * s.price, 0, 'Below the next block, so only the share price can earn', stockUrl(s.id, 'owned'));
+    // Spare shares count as earning 10% a year, the wiki's average price growth.
+    if (spare > 0) cand.push({ kind: 'spare', s, shares: spare, amount: spare * s.price * 0.999, year: spare * s.price * 0.1 });
+    if (s.inc && year) { // Only the newest block can be sold without touching the others.
+      const shares = s.req * 2 ** (s.inc - 1), c = { kind: 'block', s, shares, amount: shares * s.price * 0.999, year };
+      if (s.ready || s.daysLeft >= s.freq - 2) cand.push(c); else later.push(c);
+    }
+  }
+  const run = (c, sk) => allot(c, sp, terms, bankFree, sk);
+  let best = run(cash, skip);
+  const better = c => { const sk = c.s ? new Set([...skip, c.s.id]) : skip, r = run(cash + c.amount, sk); return { c, r, sk, gain: r.year - best.year - c.year }; };
+  const worth = x => x.gain >= Math.max(5e5, x.c.amount * 0.03);
+  for (let i = 0; i < 6; i++) {
+    const x = cand.filter(c => !sources.includes(c) && !(c.s && (skip.has(c.s.id) || best.moves.some(m => m.s === c.s)))).map(better).filter(worth).sort((a, b) => b.gain - a.gain)[0];
+    if (!x) break;
+    sources.push(x.c); cash += x.c.amount; x.sk.forEach(id => skip.add(id)); best = x.r;
+  }
+  const wait = later.filter(c => !skip.has(c.s.id) && !best.moves.some(m => m.s === c.s)).map(better).filter(worth).sort((a, b) => b.gain - a.gain)[0];
+  const total = places.reduce((a, p) => a + p.amount, 0), year = places.reduce((a, p) => a + p.amount * (p.rate || 0) / 100, 0);
+  const gain = best.year - sources.filter(c => c.kind !== 'spare').reduce((a, c) => a + c.year, 0);
+  const options = [...terms.map(t => ({ name: `City bank, ${term(t.days)}`, rate: t.rate, cost: 0, url: URLS.bank })), { name: 'Cayman bank', rate: CAYMAN, cost: 0, url: URLS.travel },
+    ...sp.filter(s => !s.passive && s.val && s.freq).map(s => ({ name: `${s.acr}, ${s.inc ? 'next' : 'first'} block`, rate: s.val * 365 / s.freq / Math.max(s.price, s.cost) * 100, cost: s.cost, url: stockUrl(s.id, 'owned') }))].sort((a, b) => b.rate - a.rate);
+  const steps = [];
+  if (best.moves.length) {
+    if (matured) steps.push([`Collect ${money(cb.amount + (cb.profit || 0))} from the bank. Your investment has finished.`, URLS.bank, 'Bank']);
+    if (M.vault > 0) steps.push([`Take ${money(M.vault)} out of your vault.`, URLS.vault, 'Vault']);
+    for (const c of sources) {
+      if (c.kind === 'faction') steps.push([`Ask your faction\u2019s banker for your ${money(c.amount)}.`, URLS.factions + '?step=your', 'Your faction']);
+      if (c.kind === 'cayman') steps.push([`Fly to the Cayman Islands and withdraw ${money(c.amount)}. Fly straight home, because it can be mugged once you land.`, URLS.travel, 'Travel']);
+      if (c.kind === 'block' && c.s.ready) steps.push([`Collect ${c.s.desc} from ${c.s.name} first, so you don\u2019t lose it.`, stockUrl(c.s.id, 'dividend'), c.s.acr]);
+      if (c.s) steps.push([`Sell ${num(c.shares)} ${c.kind === 'spare' ? 'spare ' : ''}shares of ${c.s.name} for about ${money(c.amount)}. ${c.kind === 'spare' ? 'They don\u2019t count towards a payout.' : 'The money earns more elsewhere.'}`, stockUrl(c.s.id, 'owned'), c.s.acr]);
+    }
+    if (best.moves.some(m => m.kind === 'stock') && !owned(D).ticker) steps.push(['Buy a Stock Ticker for 50 points, if you don\u2019t have one yet.', URLS.points, 'Points']);
+    for (const m of best.moves) {
+      if (m.kind === 'bank') steps.push([`Open the bank and choose ${term(m.days)}, at about ${m.rate.toFixed(1)}% a year. If that term isn\u2019t open to you yet, pick the longest one that is.`, URLS.bank, 'Bank'], [`Invest ${money(m.amount)}. ${m.short ? 'A short term keeps you close to the next stock block.' : 'It is locked until the term ends.'}`]);
+      else steps.push([`Buy ${num(m.need)} shares of ${m.s.name} for about ${money(m.amount)}. It pays ${m.s.desc} every ${plural(m.s.freq, 'day')}, about ${m.rate.toFixed(1)}% a year.`, stockUrl(m.s.id, 'owned'), m.s.acr]);
+    }
+    if (best.moves.some(m => m.kind === 'stock')) steps.push(['Come back to collect each payout. This page tells you when one is ready.']);
+  }
+  return { places, total, year, rate: total ? year / total * 100 : 0, sources, moves: best.moves, moved: best.moves.reduce((a, m) => a + m.amount, 0), left: best.left, inHand: Math.min(M.wallet, best.left + keep), gain, target: best.target, wait: wait && { s: wait.c.s, days: wait.c.s.daysLeft, gain: wait.gain }, options, steps, bankUntil: bankFree ? null : cb.until * 1000 };
+}
 function advise(D, set, now) {
   set = fit(D, set); const own = owned(D);
   const u = D.user, g = D.g || {}, inv = D.inv, out = [], P = place(u, now);
@@ -193,7 +283,7 @@ function advise(D, set, now) {
     ['Open your medical items.', URLS.medical, 'Medical items'], ['Use one. Stronger items take more time off.'], ['Repeat until you are out, or wait if your medical cooldown is full.'], ...(u.faction ? [['None left? Look in your faction\u2019s armoury.', URLS.armouryMed, 'Medical armoury']] : [])], 'any');
   if (P.state === 'Jail') add('jail', 97, 'Get out of jail', `You are out in ${P.until ? span(P.until - now) : 'a while'}.`, [
     ['Open the jail and find your name.', URLS.jail, 'Jail'], ['Ask a friend or your faction to bust you or pay your bail.', URLS.messages, 'Messages'], ['Or wait. You are released when the timer ends.']], 'any');
-  const inCayman = P.state === 'Abroad' && P.country === 'Cayman Islands', bankIt = M && cash > set.cashLimit;
+  const inCayman = P.state === 'Abroad' && P.country === 'Cayman Islands', plan = moneyPlan(D, set, now), put = plan && plan.moved >= 1e6 && plan.gain > 0, idle = put ? plan.inHand : cash, bankIt = M && idle > set.cashLimit;
   if (P.state === 'Abroad') {
     const c = P.country && travelPlan(g, set).find(x => x.country === P.country), n = c && c.goods.slice(0, 2).map(x => `${x.name} (${money(x.gain)} profit each)`).join(' or ');
     add('abroad', 96, `Stock up in ${the(P.country)}, then fly home`, n ? `Best margins here: ${n}.` : 'Fill your travel slots before you leave.', [
@@ -250,12 +340,13 @@ function advise(D, set, now) {
   const ticker = own.ticker ? [] : [['Buy a Stock Ticker for 50 points, if you don\u2019t have one yet.', URLS.points, 'Points']];
   if (bankIt) {
     const trip = FLIGHTS['Cayman Islands'][0] * 2 * (METHODS[set.method] || 1);
-    if (inCayman) add('cash', 98, `Deposit ${money(cash)} in the Cayman bank`, 'Do this before you fly home. It earns 0.5% a month on the lowest balance you hold that month, so leave it in for whole months when you can.', [['Open Torn. It shows the Cayman Islands while you are there.', URLS.home, 'Torn home'], ['Open the bank there and deposit your cash.'], ['Then travel back to Torn.', URLS.home, 'Torn home']], 'any');
-    else if (early) add('cash', 88, `Move ${money(cash)} off your hands`, 'Money in your wallet can be mugged. The Cayman bank needs travel, which opens at level 15.', [['Open the city bank.', URLS.bank, 'Bank'], ['Invest what you won\u2019t need until the term ends.'], ...ticker, ['Put the rest in stocks, which you can sell at any time in Torn.', URLS.stocks, 'Stocks']]);
-    else add('cash', 88, `Bank ${money(cash)} in the Cayman Islands`, `Money in your wallet can be mugged. The Cayman bank pays 0.5% a month on the lowest balance you hold that month. The flight there and back takes about ${span(trip * 6e4)}.`, [
+    if (inCayman) add('cash', 98, `Deposit ${money(idle)} in the Cayman bank`, 'Do this before you fly home. It earns 0.5% a month on the lowest balance you hold that month, so leave it in for whole months when you can.', [['Open Torn. It shows the Cayman Islands while you are there.', URLS.home, 'Torn home'], ['Open the bank there and deposit your cash.'], ['Then travel back to Torn.', URLS.home, 'Torn home']], 'any');
+    else if (early) add('cash', 88, `Move ${money(idle)} off your hands`, 'Money in your wallet can be mugged. The Cayman bank needs travel, which opens at level 15.', [['Open the city bank.', URLS.bank, 'Bank'], ['Invest what you won\u2019t need until the term ends.'], ...ticker, ['Put the rest in stocks, which you can sell at any time in Torn.', URLS.stocks, 'Stocks']]);
+    else add('cash', 88, `Bank ${money(idle)} in the Cayman Islands`, `Money in your wallet can be mugged. The Cayman bank pays 0.5% a month on the lowest balance you hold that month. The flight there and back takes about ${span(trip * 6e4)}.`, [
       ['Open the travel page and choose the Cayman Islands.', URLS.travel, 'Travel'], [`Fly there${set.method === 'Standard' ? '. A standard ticket costs $10,000' : ''}.`], ['When you land, open the bank there and deposit your cash.', URLS.home, 'Torn home'], ['Buy items to resell, then fly home.'], [`Can\u2019t fly now? Park the money in stocks. Selling costs a 0.1% fee and prices can fall.${own.ticker ? '' : ' You need a Stock Ticker (50 points).'}`, URLS.stocks, 'Stocks']]);
   }
-  if (M && (!M.city_bank || !M.city_bank.amount || M.city_bank.until * 1000 <= now)) {
+  if (put) add('invest', cash > set.cashLimit ? 88 : 70 + boost('money', 14), `Put ${money(plan.moved)} to work`, `It would earn about ${money(plan.gain / 365)} more a day than it does now.`, plan.steps);
+  else if (M && (!M.city_bank || !M.city_bank.amount || M.city_bank.until * 1000 <= now)) {
     const matured = M.city_bank && M.city_bank.amount && M.city_bank.until * 1000 <= now, liquid = cash + (M.vault || 0);
     if (matured) add('bank', 86, 'Collect your bank investment', `${money(M.city_bank.amount + (M.city_bank.profit || 0))} has matured.`, [['Open the bank and collect your money.', URLS.bank, 'Bank'], ['Choose a new term and invest again, so that it keeps earning.']]);
     else if (liquid >= 1e6) add('bank', 58 + boost('money', 14), 'Start a bank investment', `You have ${money(liquid)} in cash${M.vault ? ' and vault' : ''}, and nothing invested. Longer terms pay a better rate, but the money is locked in.`, [
@@ -338,4 +429,4 @@ function milestones(D, set) {
   if (u.battlestats) add(tot >= 1e7, 'Reach 10 million total battle stats', 'Specialist gyms and happy jumps come into play.', train);
   return out;
 }
-if (typeof module !== 'undefined') module.exports = { owned, fit, meritPlan, tripSteps, stockSteps, URLS, advise, upcoming, milestones, bar, stockPlan, travelPlan, museumPlan, eduPlan, gymPlan, benefitValue, DEFAULTS, money, span, nextReset };
+if (typeof module !== 'undefined') module.exports = { moneyPlan, bankTerms, owned, fit, meritPlan, tripSteps, stockSteps, URLS, advise, upcoming, milestones, bar, stockPlan, travelPlan, museumPlan, eduPlan, gymPlan, benefitValue, DEFAULTS, money, span, nextReset };

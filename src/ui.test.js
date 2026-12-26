@@ -11,6 +11,7 @@ const { chromium } = require('playwright'), { demoData } = require('./demo.js'),
       else if (k === 'torn') b = { education: d.g.education, gyms: d.g.gyms, museum: d.g.museum, merits: d.g.merits };
       else if (k === 'torn/stocks') b = { stocks: d.g.stocks };
       else if (k === 'torn/items') b = { items: d.g.items.map(i => ({ ...i, value: { market_price: i.price, shops: Object.entries(i.abroad || {}).map(([country, buy_price]) => ({ country, shop: 'x', buy_price })) } })) };
+      else if (k === 'torn/bank') b = { bank: d.g.bank };
       else if (k === 'market/pointsmarket') b = { pointsmarket: [{ id: 1, cost: 32000 }, { id: 2, cost: 31000 }] };
       else if (k === 'user/inventory') b = { inventory: { items: u.searchParams.get('cat') === 'Drug' ? [{ id: 206, amount: 3 }] : [], timestamp: 1 } };
       else if (k === 'user/log' && u.searchParams.get('log') === '4915') b = { log: [{ details: { id: 4915 } }] };
@@ -34,6 +35,7 @@ const { chromium } = require('playwright'), { demoData } = require('./demo.js'),
   await p.click('#gear'); await p.click('dialog [data-act=forget]'); await p.click('dialog [data-act=forget]'); A.equal(await p.evaluate(() => localStorage.getItem('tnm.key')), null); await p.waitForSelector('#keyform');
   const f = 'file://' + path.join(__dirname, 'dist/preview/index.html');
   for (const [w, h, n, dk] of [[360, 780, 'phone', 0], [1280, 860, 'desk', 0], [390, 844, 'dark', 1]]) { p = await open(w, h, f, dk); for (const t of ['now', 'progress', 'money', 'links', 'tools']) { await p.click(`#nav [data-tab=${t}]`); await p.evaluate(() => document.querySelectorAll('.how, .then > li:nth-child(-n+2) > details').forEach((d, i) => d.open = i < 6)); await fit(p, n + t); await p.screenshot({ path: `shots/${n}-${t}.png`, fullPage: n !== 'dark' }); } await p.fill('#toolq', 'racing'); A.equal(await p.locator('.tools li').count() >= 3, true); }
+  p = await open(360, 780, f); await p.click('#nav [data-tab=money]'); await p.evaluate(() => { D.user.money.city_bank = null; D.user.money.wallet = 4e8; D.user.money.cayman_bank = 5e7; render(); }); A.match(await p.textContent('.advisor'), /Do this for about/); await fit(p, 'advisor'); await p.screenshot({ path: 'shots/advisor.png' , fullPage: true });
   // single-file copy, opened straight from disk
   p = await open(390, 844, 'file://' + path.join(__dirname, 'dist/next-move.html')); await p.fill('#keyin', 'abcdefghij123456'); await p.click('#keyform .btn'); await p.waitForSelector('.then');
   console.log('errors', errs); A.equal(errs.length, 0); console.log('ui ok'); await br.close(); srv.close();

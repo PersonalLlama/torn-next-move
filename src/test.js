@@ -21,7 +21,7 @@ A(/bank\.php/.test(cash(u => { u.profile.level = 9; }).url));
 E.advise({ t: now, user: {}, g: {} }, S, now); E.upcoming({ t: now, user: {}, g: {} }, S, now); E.milestones({ t: now, user: {}, g: {} }, S);
 // every suggestion has at least two steps, and every link has a label and is https
 const seen = new Set(), okSteps = (st, n) => { A(st.length >= 2, n + ' needs steps'); A(st.some(x => x[1]), n + ' needs a link'); st.forEach(x => { A(x[0] && !/undefined|NaN|null/.test(x.join(' ')), n + ': ' + x); if (x[1]) A(/^https:\/\//.test(x[1]) && x[2], n + ': ' + x); }); };
-const cases = [mk(), mk(u => { u.profile.level = 6; u.education.current = null; u.job = null; u.faction = null; u.stocks = []; }), mk(u => { u.organizedCrime = null; u.bars.energy.current = 5; u.bars.nerve.current = 3; u.bars.life.current = 100; u.cooldowns.booster = 0; u.money.city_bank = null; u.bars.chain = { current: 50, timeout: 200 }; u.missions.givers[0].contracts.forEach(c => c.status = 'Available'); }), mk((u, d) => { u.bars.energy.current = 5; u.money.points = 4; d.inv = {}; u.money.city_bank.until = 5; }), mk((u, d) => { d.g = {}; d.inv = null; u.education.current = null; }),
+const cases = [mk(), mk(u => { u.profile.level = 6; u.education.current = null; u.job = null; u.faction = null; u.stocks = []; }), mk(u => { u.organizedCrime = null; u.bars.energy.current = 5; u.bars.nerve.current = 3; u.bars.life.current = 100; u.cooldowns.booster = 0; u.money.city_bank = null; u.bars.chain = { current: 50, timeout: 200 }; u.missions.givers[0].contracts.forEach(c => c.status = 'Available'); }), mk((u, d) => { u.bars.energy.current = 5; u.money.points = 4; d.inv = {}; u.money.city_bank.until = 5; }), mk((u, d) => { d.g.bank = null; u.money.city_bank = null; }), mk(u => { u.money.city_bank = null; u.money.wallet = 3e8; }), mk((u, d) => { d.g = {}; d.inv = null; u.education.current = null; }),
   ...['Hospital', 'Jail', 'Traveling', 'Abroad'].map(st => mk(u => { u.profile.status = { state: st, until: now / 1000 + 600 }; if (/Tr|Ab/.test(st)) u.travel = { destination: 'Cayman Islands', arrival_at: now / 1000 + (st === 'Abroad' ? -30 : 900) }; }))];
 for (const d of cases) { const q = ids(d); q.now.concat(q.later).forEach(a => { seen.add(a.id); okSteps(a.steps, a.id); A.equal(a.url, a.steps.find(x => x[1])[1]); }); E.milestones(d, S).forEach(m => okSteps(m.steps, m.t)); if (d.g.items) E.travelPlan(d.g, S).forEach(t => okSteps(E.tripSteps(t), t.country)); E.stockPlan(d.user, d.g).filter(s => !s.ready).forEach(s => okSteps(E.stockSteps(s, null), s.acr)); }
 const all = [...require('fs').readFileSync(__dirname + '/engine.js', 'utf8').matchAll(/\badd\('([a-z-]+)', /g)].map(m => m[1]); A.deepEqual([...new Set(all)].filter(x => !seen.has(x)), []); console.log(seen.size + ' suggestion types checked');
@@ -37,6 +37,19 @@ A(!has(ids(mk(u => { u.merits.available = 1; u.merits.upgrades = [18, 24, 27, 1]
 A(!has(ids(mk(u => { u.education.complete = [1, 2, 3, 4, 5, 6]; u.education.current = null; })), 'education'));
 A.equal(E.owned(mk(u => { u.stocks = []; })).ticker, null); A.equal(E.owned(mk((u, d) => { u.stocks = []; d.unlocks = { ticker: true }; })).ticker, true);
 A.equal(E.stockSteps(E.stockPlan(mk().user, mk().g)[0], true).length + 1, E.stockSteps(E.stockPlan(mk().user, mk().g)[0], null).length);
+// money advisor
+const mp = f => E.moneyPlan(mk(f), S, now), kinds = p => p.moves.map(m => m.kind + (m.s ? m.s.acr : m.days));
+let q = mp(); A.deepEqual(q.moves, []); A.equal(q.left, 11.4e6); A(q.bankUntil); // bank busy, nothing affordable
+q = mp(u => { u.money.city_bank = null; }); A.deepEqual(kinds(q), ['bank90']); A.equal(q.moved, 11.4e6);
+A(Math.abs(E.bankTerms(mk(u => { u.merits.upgrades = [{ id: 27, level: 10 }]; }).user, mk().g)[0].rate - 48) < 1e-9);
+q = mp(u => { u.money.city_bank = null; u.money.wallet = 5e9; }); A(q.moves.filter(m => m.kind === 'bank').length === 1 && q.moves.find(m => m.kind === 'bank').amount <= 2e9); A(q.moved + q.left <= 5e9);
+q = mp(u => { u.money.city_bank.until = 5; }); A(/Collect/.test(q.steps[0][0])); A.equal(q.moved, 11.4e6 + 20.74e6);
+q = mp(u => { u.money.city_bank = null; u.money.cayman_bank = 1e8; }); A(q.sources.some(c => c.kind === 'cayman')); A(q.gain > 0);
+q = mp(u => { u.money.cayman_bank = 1e7; }); A.equal(q.sources.length, 0); // nowhere better while the bank is busy
+q = mp(u => { u.money.city_bank = null; u.stocks = [{ id: 9, shares: 180000, transactions: [], bonus: { available: false, increment: 1, progress: 15, frequency: 31 } }]; }); A(q.sources.some(c => c.kind === 'spare' && c.shares === 80000)); A(!q.sources.some(c => c.kind === 'block'));
+q = mp((u, d) => { u.money.city_bank = null; d.g.bank = [{ days: 90, rate: 60 }]; }); A(q.sources.some(c => c.kind === 'block' && c.s.acr === 'TCT')); A(!q.sources.some(c => c.s && c.s.acr === 'WSU')); A(q.steps.findIndex(x => /Collect/.test(x[0])) < q.steps.findIndex(x => /Sell/.test(x[0])));
+A.equal(E.moneyPlan({ t: now, user: {}, g: {} }, S, now), null);
+r = ids(mk(u => { u.money.city_bank = null; })); A(has(r, 'invest') && !has(r, 'cash') && !has(r, 'bank'));
 // bars
 let b = E.bar({ current: 135, maximum: 150, increment: 5, interval: 600, tick_time: 240, full_time: 1440 }, now, now + 241000); A.equal(b.cur, 140);
 b = E.bar({ current: 135, maximum: 150, increment: 5, interval: 600, tick_time: 240, full_time: 1440 }, now, now + 1440000); A.equal(b.cur, 150);
