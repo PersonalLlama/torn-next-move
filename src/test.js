@@ -13,6 +13,10 @@ r = ids(mk(u => { u.bars.energy.current = 5; u.bars.energy.full_time = 17000; })
 r = ids(mk(u => { u.education.current = null; u.job = null; u.faction = null; delete u.organizedCrime; })); A(has(r, 'education') && has(r, 'job') && has(r, 'faction') && !has(r, 'oc'));
 r = ids(mk(u => { u.organizedCrime = null; })); A(has(r, 'oc'));
 r = ids(mk(), { ...S, stacking: true }); A(!has(r, 'energy-gym'));
+const cash = f => E.advise(mk(f), S, now).now.find(a => a.id === 'cash');
+A.equal(cash(u => { u.money.wallet = 1e7; }), undefined); A(/Cayman/.test(cash(u => { u.money.wallet = 10000001; }).title)); A(/travel$/.test(cash().url));
+A.equal(top(ids(mk(u => { u.profile.status = { state: 'Abroad' }; u.travel = { destination: 'Cayman Islands', arrival_at: now / 1000 - 30 }; }))), 'cash');
+A(/bank\.php/.test(cash(u => { u.profile.level = 9; }).url));
 // minimal data must not crash
 E.advise({ t: now, user: {}, g: {} }, S, now); E.upcoming({ t: now, user: {}, g: {} }, S, now); E.milestones({ t: now, user: {}, g: {} }, S);
 // bars

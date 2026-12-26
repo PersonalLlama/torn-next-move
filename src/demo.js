@@ -25,7 +25,7 @@ function demoData(now) {
     profile: { id: 1, name: 'SamplePlayer', level: 22, rank: 'Average', age: 212, property: { id: 1, name: 'Villa' }, status: { state: 'Okay', description: 'Okay', until: null } },
     bars: { energy: { current: 135, maximum: 150, increment: 5, interval: 600, tick_time: 240, full_time: 1440 }, nerve: { current: 38, maximum: 45, increment: 1, interval: 300, tick_time: 130, full_time: 1930 }, happy: { current: 1840, maximum: 2525, increment: 5, interval: 900, tick_time: 400, full_time: 122800 }, life: { current: 1130, maximum: 1260, increment: 63, interval: 300, tick_time: 90, full_time: 690 }, chain: null },
     cooldowns: { drug: 0, medical: 0, booster: 5400 }, refills: { energy: false, nerve: false, token: true, special_count: 0 },
-    money: { points: 84, wallet: 612400, company: 0, vault: 4100000, cayman_bank: 0, city_bank: { amount: 20000000, profit: 740000, duration: 30, until: s + 6 * D + 4 * H, invested_at: s - 24 * D }, faction: null, daily_networth: 98000000 },
+    money: { points: 84, wallet: 12400000, company: 0, vault: 4100000, cayman_bank: 0, city_bank: { amount: 20000000, profit: 740000, duration: 30, until: s + 6 * D + 4 * H, invested_at: s - 24 * D }, faction: null, daily_networth: 98000000 },
     education: { complete: [1, 3], current: { id: 2, until: s + 3 * D + 5 * H } }, travel: { destination: 'Torn', method: null, departed_at: null, arrival_at: null, time_left: 0 },
     battlestats: { strength: bs(61200), defense: bs(48100), speed: bs(57400), dexterity: bs(39900), total: 206600 },
     gym: { id: 9, name: 'Knuckle Heads', unlocked_gyms: [{ id: 8, name: 'Global Gym', available: true }, { id: 9, name: 'Knuckle Heads', available: true }, { id: 10, name: 'Pioneer Fitness', available: true }] },

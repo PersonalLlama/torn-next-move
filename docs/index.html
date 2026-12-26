@@ -85,7 +85,7 @@ const FLIGHTS = {
 };
 const METHODS = { Standard: 1, Airstrip: 0.7, 'Private jet (WLT)': 0.5, 'Business class': 0.3 };
 const DEFAULTS = {
-  goal: 'balanced', drugs: true, points: true, race: true, stacking: false, cashLimit: 250000, capacity: 10, method: 'Standard',
+  goal: 'balanced', drugs: true, points: true, race: true, stacking: false, cashLimit: 1e7, capacity: 10, method: 'Standard',
   split: { strength: 25, defense: 25, speed: 25, dexterity: 25 }, open: 'web',
 };
 
@@ -254,7 +254,12 @@ function advise(D, set, now) {
     const x = ed && ed.open[0];
     add('education', 91, 'Start a course', x ? `Nothing is running. ${x.name} is a good next one: ${span(x.duration * 1000)}${x.prerequisites.cost ? ', ' + money(x.prerequisites.cost) : ''}.` : 'Nothing is running, and courses give permanent bonuses.', 'Open education', URLS.edu);
   }
-  if (M && cash >= set.cashLimit) add('cash', 88, `Move ${money(cash)} off your hands`, 'Money in your wallet can be mugged. Put it in a vault, the bank or stocks.', 'Open your vault', URLS.vault, 'torn', ['Open stocks', URLS.stocks]);
+  if (M && cash > set.cashLimit) {
+    const there = P.state === 'Abroad' && P.country === 'Cayman Islands', trip = FLIGHTS['Cayman Islands'][0] * 2 * (METHODS[set.method] || 1);
+    if (there) add('cash', 98, `Deposit ${money(cash)} in the Cayman bank`, 'You are already here, so bank it before you fly home.', 'Open Torn', URLS.home, 'any');
+    else if (early) add('cash', 88, `Move ${money(cash)} off your hands`, 'Money in your wallet can be mugged. The Cayman bank needs travel, which opens at level 15, so use the city bank or stocks for now.', 'Open the bank', URLS.bank, 'torn', ['Open stocks', URLS.stocks]);
+    else add('cash', 88, `Bank ${money(cash)} in the Cayman Islands`, `Money in your wallet can be mugged. The flight there and back takes about ${span(trip * 6e4)}.`, 'Open travel', URLS.travel, 'torn', ['Open stocks', URLS.stocks]);
+  }
   if (M && (!M.city_bank || !M.city_bank.amount || M.city_bank.until * 1000 <= now)) {
     const matured = M.city_bank && M.city_bank.amount && M.city_bank.until * 1000 <= now, liquid = cash + (M.vault || 0);
     if (matured) add('bank', 86, 'Collect your bank investment', `${money(M.city_bank.amount + (M.city_bank.profit || 0))} has matured. Collect it and invest again.`, 'Open the bank', URLS.bank);
@@ -361,7 +366,7 @@ function demoData(now) {
     profile: { id: 1, name: 'SamplePlayer', level: 22, rank: 'Average', age: 212, property: { id: 1, name: 'Villa' }, status: { state: 'Okay', description: 'Okay', until: null } },
     bars: { energy: { current: 135, maximum: 150, increment: 5, interval: 600, tick_time: 240, full_time: 1440 }, nerve: { current: 38, maximum: 45, increment: 1, interval: 300, tick_time: 130, full_time: 1930 }, happy: { current: 1840, maximum: 2525, increment: 5, interval: 900, tick_time: 400, full_time: 122800 }, life: { current: 1130, maximum: 1260, increment: 63, interval: 300, tick_time: 90, full_time: 690 }, chain: null },
     cooldowns: { drug: 0, medical: 0, booster: 5400 }, refills: { energy: false, nerve: false, token: true, special_count: 0 },
-    money: { points: 84, wallet: 612400, company: 0, vault: 4100000, cayman_bank: 0, city_bank: { amount: 20000000, profit: 740000, duration: 30, until: s + 6 * D + 4 * H, invested_at: s - 24 * D }, faction: null, daily_networth: 98000000 },
+    money: { points: 84, wallet: 12400000, company: 0, vault: 4100000, cayman_bank: 0, city_bank: { amount: 20000000, profit: 740000, duration: 30, until: s + 6 * D + 4 * H, invested_at: s - 24 * D }, faction: null, daily_networth: 98000000 },
     education: { complete: [1, 3], current: { id: 2, until: s + 3 * D + 5 * H } }, travel: { destination: 'Torn', method: null, departed_at: null, arrival_at: null, time_left: 0 },
     battlestats: { strength: bs(61200), defense: bs(48100), speed: bs(57400), dexterity: bs(39900), total: 206600 },
     gym: { id: 9, name: 'Knuckle Heads', unlocked_gyms: [{ id: 8, name: 'Global Gym', available: true }, { id: 9, name: 'Knuckle Heads', available: true }, { id: 10, name: 'Pioneer Fitness', available: true }] },
@@ -521,7 +526,7 @@ const store = {
   set(k, v) { mem[k] = v; try { localStorage.setItem('tnm.' + k, JSON.stringify(v)); } catch (e) { /* storage full or blocked: keep it in memory */ } },
   del(k) { delete mem[k]; try { localStorage.removeItem('tnm.' + k); } catch (e) { /* nothing stored */ } },
 };
-const loadSettings = () => { const s = store.get('settings', {}); return { ...DEFAULTS, ...s, split: { ...DEFAULTS.split, ...(s.split || {}) } }; };
+const loadSettings = () => { const s = store.get('settings', {}); if (s.cashLimit === 250000) delete s.cashLimit; /* the old default */ return { ...DEFAULTS, ...s, split: { ...DEFAULTS.split, ...(s.split || {}) } }; };
 let set = loadSettings(), key = PREVIEW ? null : store.get('key', null), demo = PREVIEW, D = null, err = '', busy = false, stopped = false, tab = 'now', timer = 0, toolCat = -1, run = 0;
 
 // ---- API ----
@@ -664,7 +669,7 @@ function viewMoney() {
   const u = D.user, g = D.g, t = travelPlan(g, set), sp = stockPlan(u, g), mu = museumPlan(g, D.inv), out = [];
   const lvl = u.profile ? u.profile.level : 0;
   out.push(`<div class="two"><div><section><h2>Best trips</h2><p>${lvl && lvl < 15 ? 'Travel opens at level 15. ' : ''}Profit with ${plural(+set.capacity || 10, 'item')}, ${esc(set.method.toLowerCase())} flights, at today\u2019s market value. Torn\u2019s API has no overseas stock levels, so check stock first.</p><div class="acts">${link(URLS.travelStock, 'Check stock', 'btn small')}${link(URLS.travel, 'Open travel', 'btn small ghost')}</div>${t.length ? `<ol class="trips">${t.map(x => `<li><b>${esc(x.country)}</b><b class="r">${money(x.hourly)}/h</b><p>${x.goods.slice(0, 3).map(i => `${esc(i.name)} +${money(i.gain)}`).join(', ')}</p><small>${span(x.trip * 6e4)} return, ${money(x.profit)} a trip, bring ${money(x.cash)}</small></li>`).join('')}</ol>` : '<p>Waiting for item prices.</p>'}</section></div><div>`);
-  if (u.money) out.push(`<section><h2>Cash</h2><ul class="kv"><li><span>Wallet</span><b>${money(u.money.wallet)}</b></li><li><span>Vault</span><b>${money(u.money.vault)}</b></li><li><span>Bank</span><b>${u.money.city_bank ? money(u.money.city_bank.amount) : 'Nothing invested'}</b></li><li><span>Points</span><b>${num(u.money.points)}</b></li></ul><div class="acts">${link(URLS.vault, 'Vault', 'btn small')}${link(URLS.bank, 'Bank', 'btn small ghost')}</div></section>`);
+  if (u.money) out.push(`<section><h2>Cash</h2><ul class="kv"><li><span>Wallet</span><b>${money(u.money.wallet)}</b></li>${u.money.vault ? `<li><span>Vault</span><b>${money(u.money.vault)}</b></li>` : ''}<li><span>Cayman bank</span><b>${money(u.money.cayman_bank)}</b></li><li><span>Bank</span><b>${u.money.city_bank ? money(u.money.city_bank.amount) : 'Nothing invested'}</b></li><li><span>Points</span><b>${num(u.money.points)}</b></li></ul><div class="acts">${link(URLS.bank, 'Bank', 'btn small')}${u.money.vault ? link(URLS.vault, 'Vault', 'btn small ghost') : ''}</div></section>`);
   const priced = sp.filter(s => s.roi).sort((a, b) => b.roi - a.roi), rest = sp.filter(s => !s.roi && !s.done);
   if (sp.length) out.push(`<section><h2>Stock benefits</h2><p>Yearly return on the next block, from today\u2019s share price and item values. Benefits that have no market value are listed underneath.</p><ol class="trips">${priced.slice(0, 12).map(s => `<li><b>${esc(s.acr)}${s.inc ? `, ${plural(s.inc, 'block')} owned` : ''}</b><b class="r">${s.roi.toFixed(1)}%</b><p>${esc(s.desc)} every ${plural(s.freq, 'day')}</p><small>${s.ready ? 'Ready to collect now' : `${money(s.cost)} to reach the next block`}</small></li>`).join('')}</ol>${rest.length ? `<details class="more"><summary>${plural(rest.length, 'other benefit')}</summary><ul class="lines">${rest.map(s => `<li><b>${esc(s.acr)}</b><span>${money(s.cost)}</span><p>${esc(s.desc)}</p></li>`).join('')}</ul></details>` : ''}${link(URLS.stocks, 'Open stocks', 'btn small')}</section>`);
   if (mu.length) out.push(`<section><h2>Museum sets</h2>${mu.map(m => `<p><b>${esc(m.name)}</b>: ${m.sets ? `${plural(m.sets, 'complete set')}, worth ${num(m.sets * m.points)} points.` : `${m.owned} of ${m.size} types.`} ${m.miss.length ? `${m.sets ? 'For another, get' : 'Missing'} ${m.miss.slice(0, 6).map(x => link(URLS.market + '#/market/view=search&itemID=' + x.id, esc(x.name))).join(', ')}${m.miss.length > 6 ? ` and ${m.miss.length - 6} more` : ''}.` : ''}</p>`).join('')}${link(URLS.museum, 'Open the museum', 'btn small')}</section>`);
@@ -697,7 +702,7 @@ function openSettings() {
   <label for="set-goal">What matters most to you</label><select id="set-goal">${o(set.goal, [['balanced', 'A bit of everything'], ['level', 'Levelling up'], ['stats', 'Battle stats'], ['money', 'Money']])}</select>
   <label for="set-open">Open Torn links in</label><select id="set-open">${o(set.open, [['web', 'Browser'], ['pda', 'Torn PDA app']])}</select>
   <fieldset><legend>Suggest</legend>${ck('drugs', 'Xanax when the drug cooldown is clear')}${ck('points', 'Daily refills with points')}${ck('race', 'Racing')}${ck('stacking', 'I\u2019m saving energy for a happy jump (hides energy advice)')}</fieldset>
-  <label for="set-cashLimit">Warn when my wallet reaches ($)</label><input id="set-cashLimit" type="number" inputmode="numeric" min="0" step="1000" value="${esc(set.cashLimit)}">
+  <label for="set-cashLimit">Warn when my wallet goes over ($)</label><input id="set-cashLimit" type="number" inputmode="numeric" min="0" step="1000" value="${esc(set.cashLimit)}">
   <fieldset><legend>Travel</legend><label for="set-method">Flight type</label><select id="set-method">${o(set.method, Object.keys(METHODS).map(m => [m, m]))}</select><label for="set-capacity">Items I can carry</label><input id="set-capacity" type="number" inputmode="numeric" min="1" max="100" value="${esc(set.capacity)}"></fieldset>
   <fieldset><legend>Target stat split (%)</legend><div class="four">${STATS.map(s => `<label for="split-${s}">${cap(s)}<input id="split-${s}" type="number" inputmode="numeric" min="0" max="100" value="${esc(set.split[s])}"></label>`).join('')}</div><div class="snz"><button type="button" data-split="25,25,25,25">Balanced</button><button type="button" data-split="20,30,20,30">Defense and dexterity</button><button type="button" data-split="30,20,30,20">Strength and speed</button></div></fieldset>
   <div class="acts"><button class="btn" value="save">Save</button><button class="btn ghost" value="cancel" formnovalidate>Cancel</button></div>

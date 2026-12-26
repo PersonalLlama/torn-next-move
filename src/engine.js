@@ -18,7 +18,7 @@ const FLIGHTS = {
 };
 const METHODS = { Standard: 1, Airstrip: 0.7, 'Private jet (WLT)': 0.5, 'Business class': 0.3 };
 const DEFAULTS = {
-  goal: 'balanced', drugs: true, points: true, race: true, stacking: false, cashLimit: 250000, capacity: 10, method: 'Standard',
+  goal: 'balanced', drugs: true, points: true, race: true, stacking: false, cashLimit: 1e7, capacity: 10, method: 'Standard',
   split: { strength: 25, defense: 25, speed: 25, dexterity: 25 }, open: 'web',
 };
 
@@ -187,7 +187,12 @@ function advise(D, set, now) {
     const x = ed && ed.open[0];
     add('education', 91, 'Start a course', x ? `Nothing is running. ${x.name} is a good next one: ${span(x.duration * 1000)}${x.prerequisites.cost ? ', ' + money(x.prerequisites.cost) : ''}.` : 'Nothing is running, and courses give permanent bonuses.', 'Open education', URLS.edu);
   }
-  if (M && cash >= set.cashLimit) add('cash', 88, `Move ${money(cash)} off your hands`, 'Money in your wallet can be mugged. Put it in a vault, the bank or stocks.', 'Open your vault', URLS.vault, 'torn', ['Open stocks', URLS.stocks]);
+  if (M && cash > set.cashLimit) {
+    const there = P.state === 'Abroad' && P.country === 'Cayman Islands', trip = FLIGHTS['Cayman Islands'][0] * 2 * (METHODS[set.method] || 1);
+    if (there) add('cash', 98, `Deposit ${money(cash)} in the Cayman bank`, 'You are already here, so bank it before you fly home.', 'Open Torn', URLS.home, 'any');
+    else if (early) add('cash', 88, `Move ${money(cash)} off your hands`, 'Money in your wallet can be mugged. The Cayman bank needs travel, which opens at level 15, so use the city bank or stocks for now.', 'Open the bank', URLS.bank, 'torn', ['Open stocks', URLS.stocks]);
+    else add('cash', 88, `Bank ${money(cash)} in the Cayman Islands`, `Money in your wallet can be mugged. The flight there and back takes about ${span(trip * 6e4)}.`, 'Open travel', URLS.travel, 'torn', ['Open stocks', URLS.stocks]);
+  }
   if (M && (!M.city_bank || !M.city_bank.amount || M.city_bank.until * 1000 <= now)) {
     const matured = M.city_bank && M.city_bank.amount && M.city_bank.until * 1000 <= now, liquid = cash + (M.vault || 0);
     if (matured) add('bank', 86, 'Collect your bank investment', `${money(M.city_bank.amount + (M.city_bank.profit || 0))} has matured. Collect it and invest again.`, 'Open the bank', URLS.bank);
