@@ -7,7 +7,7 @@ const store = {
   set(k, v) { mem[k] = v; try { localStorage.setItem('tnm.' + k, JSON.stringify(v)); } catch (e) { /* storage full or blocked: keep it in memory */ } },
   del(k) { delete mem[k]; try { localStorage.removeItem('tnm.' + k); } catch (e) { /* nothing stored */ } },
 };
-const loadSettings = () => { const s = store.get('settings', {}); if (s.cashLimit === 250000) delete s.cashLimit; /* the old default */ return { ...DEFAULTS, ...s, split: { ...DEFAULTS.split, ...(s.split || {}) } }; };
+const loadSettings = () => { const s = store.get('settings', {}); if (!s.v && s.method === 'Standard' && s.capacity === 10) { delete s.method; delete s.capacity; } /* the old defaults, now detected */ if (s.cashLimit === 250000) delete s.cashLimit; /* the old default */ return { ...DEFAULTS, ...s, split: { ...DEFAULTS.split, ...(s.split || {}) } }; };
 let set = loadSettings(), key = PREVIEW ? null : store.get('key', null), demo = PREVIEW, D = null, err = '', busy = false, stopped = false, tab = 'now', timer = 0, toolCat = -1, run = 0;
 
 // ---- API ----
@@ -27,6 +27,7 @@ async function call(path, params) {
 }
 const MAIN = ['profile', 'bars', 'cooldowns', 'refills', 'travel', 'money', 'education', 'organizedcrime', 'missions', 'merits', 'battlestats', 'gym', 'job', 'faction', 'notifications', 'icons', 'stocks', 'virus', 'workstats', 'networth'];
 const allowed = info => { const list = info && info.selections && info.selections.user; return list && list.length ? MAIN.filter(s => list.includes(s)) : MAIN; };
+const EXTRA = ['perks', 'property', 'skills', 'bazaar'];
 async function cached(name, maxAge, fn) {
   const c = store.get('c.' + name, null);
   if (c && Date.now() - c.t < maxAge) return c.v;
@@ -35,7 +36,7 @@ async function cached(name, maxAge, fn) {
 const HOUR = 36e5;
 async function globals() {
   const g = {}, jobs = [
-    cached('torn', 24 * HOUR, async () => { const j = await call('torn', { selections: 'education,gyms,museum' }); return { education: j.education, gyms: j.gyms, museum: j.museum }; }).then(v => Object.assign(g, v)),
+    cached('torn2', 24 * HOUR, async () => { const j = await call('torn', { selections: 'education,gyms,museum,merits' }); return { education: j.education, gyms: j.gyms, museum: j.museum, merits: (j.merits || []).map(m => ({ id: m.id, name: m.name })) }; }).then(v => Object.assign(g, v)),
     cached('stocks', HOUR / 4, async () => (await call('torn/stocks', {})).stocks.map(s => ({ id: s.id, name: s.name, acronym: s.acronym, market: { price: s.market.price }, bonus: s.bonus }))).then(v => g.stocks = v),
     cached('items', 12 * HOUR, async () => (await call('torn/items', {})).items.map(i => {
       const a = {}; for (const s of i.value.shops || []) if (s.country && s.country !== 'Torn' && s.buy_price) a[s.country] = s.buy_price;
@@ -58,6 +59,19 @@ async function inventory() {
     return inv;
   });
 }
+// Changes slowly, so it is read twice an hour at most.
+async function extras(can) {
+  const list = EXTRA.filter(can); if (!list.length) return {};
+  return cached('extra', HOUR / 2, async () => { const j = await call('user', { selections: list.join(',') }), o = {}; for (const k of ['perks', 'property', 'skills']) if (j[k]) o[k] = j[k]; if (j.bazaar) o.bazaar = { exists: j.bazaar.exists }; return o; });
+}
+// Log ids: 4915 stock ticker bought. A missing entry proves nothing, because very old logs may be absent.
+const unlocks = () => cached('unlocks', 24 * HOUR, async () => ({ ticker: ((await call('user/log', { log: '4915', limit: 1 })).log || []).length > 0 }));
+// 4200 shop buy, 7011 city find, 8370 and 8371 wheel spins.
+async function doneToday() {
+  const from = Math.floor(nextReset(Date.now()) / 1000) - 86400, day = new Date().toISOString().slice(0, 10);
+  const c = await cached('daily', 3 * 60000, async () => { const l = (await call('user/log', { log: '4200,7011,8370,8371', from, limit: 100 })).log || [], has = (...id) => l.some(x => id.includes(x.details.id)); return { day, wheel: has(8370, 8371), city: l.filter(x => x.details.id === 7011).length, shops: l.filter(x => x.details.id === 4200).reduce((a, x) => a + (+(x.data && x.data.quantity) || 1), 0) }; });
+  return c.day === day ? c : null;
+}
 async function todayLog() {
   const from = Math.floor(nextReset(Date.now()) / 1000) - 86400;
   return cached('log', 5 * 60000, async () => ((await call('user/log', { from, limit: 100 })).log || []).map(l => ({ t: l.timestamp, a: l.details.title, c: l.details.category })));
@@ -74,12 +88,13 @@ async function refresh(first) {
     const user = await call('user', { selections: allowed(info).join(',') }), t = Date.now();
     if (me !== run) return false;
     if (user.organizedCrime && user.organizedCrime.error) user.organizedCrime = null;
-    D = { t, user, g: (D && D.g) || {}, inv: D && D.inv, log: D && D.log, key: info.access || {} };
+    D = { t, user: { ...((D && D.extra) || {}), ...user }, extra: D && D.extra, unlocks: D && D.unlocks, daily: D && D.daily, g: (D && D.g) || {}, inv: D && D.inv, log: D && D.log, key: info.access || {} };
     err = ''; stopped = false; snapshot(); render();
     const g = await globals(); if (me !== run) return false; D.g = g; render();
     const access = info.access || {}, can = s => !info.selections || !info.selections.user || info.selections.user.includes(s);
+    try { const v = await extras(can); if (me !== run) return false; D.extra = v; D.user = { ...D.user, ...v }; render(); } catch (e) { /* advice falls back to general steps */ }
     if (can('inventory')) try { const v = await inventory(); if (me !== run) return false; D.inv = v; } catch (e) { /* advice still works without it */ }
-    if (access.level >= 4 || /full/i.test(access.type || '')) try { const v = await todayLog(); if (me !== run) return false; D.log = v; } catch (e) { /* optional */ }
+    if (access.level >= 4 || /full/i.test(access.type || '')) for (const [k, fn] of [['unlocks', unlocks], ['daily', doneToday], ['log', todayLog]]) try { const v = await fn(); if (me !== run) return false; D[k] = v; } catch (e) { /* optional */ }
     render(); return true;
   } catch (e) {
     if (me !== run) return false;
@@ -122,18 +137,20 @@ function viewNow(now) {
   <div><section class="status"><div class="bars">${bars}</div>${cds ? `<div class="cds">${cds}</div>` : ''}</section>${checklist(r, now)}<section><h2>Coming up</h2><ol class="up">${up}</ol></section></div></div>`;
 }
 const BASE_TASKS = [
-  { id: 'wheel', t: 'Spin the wheel', url: URLS.wheel, steps: [['Open the wheels.', URLS.wheel, 'Wheels'], ['Pick the wheel you can afford and spin it.'], ['Tick this off here.']] },
+  { id: 'wheel', level: 7, t: 'Spin the wheel', url: URLS.wheel, steps: [['Open the wheels.', URLS.wheel, 'Wheels'], ['Pick the wheel you can afford and spin it.'], ['Tick this off here.']] },
   { id: 'city', t: 'Pick up items on the city map', url: URLS.city, steps: [['Open the city map.', URLS.city, 'City map'], ['Zoom in and tap any item lying on the ground.'], ['Tick this off here.']] },
-  { id: 'shops', t: 'Buy city shop items to resell', url: URLS.bits, steps: [['Open a shop, such as Bits \u2019n\u2019 Bobs.', URLS.bits, 'Bits \u2019n\u2019 Bobs'], ['Compare an item\u2019s shop price with its market price.', URLS.market, 'Item market'], ['Buy those that sell for more, up to the daily limit of 100.'], ['List them in your bazaar.', URLS.bazaar, 'Bazaar']] }];
+  { id: 'shops', t: 'Buy city shop items to resell', url: URLS.bits, steps: [['Open a shop, such as Bits \u2019n\u2019 Bobs.', URLS.bits, 'Bits \u2019n\u2019 Bobs'], ['Compare an item\u2019s shop price with its market price.', URLS.market, 'Item market'], ['Buy those that sell for more, up to the daily limit of 100.'], ['Sell them on the item market.', URLS.market, 'Item market'], ['Or list them in your bazaar.', URLS.bazaar, 'Bazaar']] }];
 function checklist(r, now) {
   const day = new Date(now).toISOString().slice(0, 10), u = D.user, saved = store.get('ticks', {}), ticks = saved.day === day ? saved.done : {}, auto = [];
   if (u.refills) { if (set.points) auto.push([u.refills.energy, 'Energy refill', URLS.points, [['Spend your energy first.', URLS.gym, 'Gym'], ['Open the points page and refill energy for 30 points.', URLS.points, 'Points']]], [u.refills.nerve, 'Nerve refill', URLS.points, [['Spend your nerve first.', URLS.crimes, 'Crimes'], ['Open the points page and refill nerve for 30 points.', URLS.points, 'Points']]]); }
   if (r.cd.drug != null && set.drugs && u.profile && u.profile.level >= 15) auto.push([r.cd.drug > 0, 'Drug cooldown running', URLS.drugs, [['Open your drugs and take one Xanax.', URLS.drugs, 'Your drugs'], ['Spend the energy in the gym.', URLS.gym, 'Gym']]]);
   if (u.education) auto.push([u.education.current && u.education.current.until * 1000 > now, 'Course running', URLS.edu, [['Open education.', URLS.edu, 'Education'], ['Pick an unlocked course and start it.']]]);
   if ('organizedCrime' in u && u.faction) auto.push([u.organizedCrime, 'In an organized crime', URLS.oc, [['Open your faction\u2019s crimes.', URLS.oc, 'Faction crimes'], ['Join the open role with your best success chance.']]]);
-  const own = store.get('tasks', []), tasks = BASE_TASKS.concat(own);
+  const own = store.get('tasks', []), tasks = BASE_TASKS.filter(t => !(t.level && u.profile && u.profile.level < t.level)).concat(own), dy = D.daily && D.daily.day === day ? D.daily : null;
+  if (dy) { if (dy.wheel) ticks.wheel = 2; if (dy.city) ticks.city = 2; if (dy.shops >= 100) ticks.shops = 2; }
+  const label = t => t.id === 'shops' && dy && dy.shops && dy.shops < 100 ? `${t.t} (${dy.shops} of 100)` : t.t;
   const n = auto.filter(a => a[0]).length + tasks.filter(t => ticks[t.id]).length;
-  return `<section><h2>Today <small>${n} of ${auto.length + tasks.length} done, resets in ${span(r.reset)}</small></h2><ul class="checks">${auto.map(a => `<li class="${a[0] ? 'done' : ''}"><i aria-label="${a[0] ? 'Done' : 'Not done'}">${a[0] ? '\u2713' : ''}</i>${a[0] ? link(a[2], esc(a[1])) : how(a[3], esc(a[1]))}</li>`).join('')}${tasks.map(t => `<li class="${ticks[t.id] ? 'done' : ''}"><input type="checkbox" id="tick-${esc(t.id)}" data-tick="${esc(t.id)}" ${ticks[t.id] ? 'checked' : ''} aria-label="${esc(t.t)}">${t.steps && !ticks[t.id] ? how(t.steps, esc(t.t)) : t.url ? link(t.url, esc(t.t)) : `<label for="tick-${esc(t.id)}">${esc(t.t)}</label>`}${t.own ? `<button class="x" data-deltask="${esc(t.id)}" aria-label="Remove ${esc(t.t)}">Remove</button>` : ''}</li>`).join('')}</ul><form id="taskform"><input id="newtask" maxlength="80" placeholder="Add your own daily task" aria-label="New daily task"><button class="btn small">Add</button></form></section>`;
+  return `<section><h2>Today <small>${n} of ${auto.length + tasks.length} done, resets in ${span(r.reset)}</small></h2><ul class="checks">${auto.map(a => `<li class="${a[0] ? 'done' : ''}"><i aria-label="${a[0] ? 'Done' : 'Not done'}">${a[0] ? '\u2713' : ''}</i>${a[0] ? link(a[2], esc(a[1])) : how(a[3], esc(a[1]))}</li>`).join('')}${tasks.map(t => `<li class="${ticks[t.id] ? 'done' : ''}"><input type="checkbox" id="tick-${esc(t.id)}" data-tick="${esc(t.id)}" ${ticks[t.id] ? 'checked' : ''} ${ticks[t.id] === 2 ? 'disabled' : ''} aria-label="${esc(t.t)}">${t.steps && !ticks[t.id] ? how(t.steps.filter(x => !(x[1] === URLS.bazaar && u.bazaar && !u.bazaar.exists)), esc(label(t))) : t.url ? link(t.url, esc(t.t)) : `<label for="tick-${esc(t.id)}">${esc(t.t)}</label>`}${t.own ? `<button class="x" data-deltask="${esc(t.id)}" aria-label="Remove ${esc(t.t)}">Remove</button>` : ''}</li>`).join('')}</ul><form id="taskform"><input id="newtask" maxlength="80" placeholder="Add your own daily task" aria-label="New daily task"><button class="btn small">Add</button></form></section>`;
 }
 function viewProgress(now) {
   const u = D.user, g = D.g, gp = gymPlan(u, g, set), ed = eduPlan(u, g), ms = milestones(D, set), hist = demo ? [] : store.get('history', []), out = [];
@@ -143,8 +160,8 @@ function viewProgress(now) {
   if (days && tot != null) { today.tot = STATS.reduce((a, s) => a + (today[s] || 0), 0); week.tot = STATS.reduce((a, s) => a + (week[s] || 0), 0); }
   out.push(`<section class="figs">${[u.profile && ['Level', num(u.profile.level), delta('level', num)], tot != null && ['Battle stats', num(tot), delta('tot', num)], u.networth && ['Networth', money(u.networth.total), delta('net', money)], u.merits && ['Merits to spend', num(u.merits.available), '']].filter(Boolean).map(f => `<div><span>${f[0]}</span><b>${f[1]}</b>${f[2]}</div>`).join('')}</section>`);
   if (!demo && !days) out.push('<p class="note">Changes over time appear here from tomorrow. This page saves one reading a day on this device.</p>');
-  const nextUp = ms.filter(m => !m.done);
-  out.push(`<div class="two"><div><section><h2>Your path</h2><ol class="path">${ms.map(m => `<li class="${m.done ? 'done' : m === nextUp[0] ? 'cur' : ''}"><i>${m.done ? '\u2713' : ''}</i><div><b>${esc(m.t)}</b>${m.done ? '' : `<p>${esc(m.d)}</p>${m === nextUp[0] ? stepList(m.steps) : how(m.steps)}`}</div></li>`).join('')}</ol></section></div><div>`);
+  const nextUp = ms.filter(m => !m.done), past = ms.filter(m => m.done);
+  out.push(`<div class="two"><div><section><h2>Your path</h2><ol class="path">${nextUp.map(m => `<li class="${m.done ? 'done' : m === nextUp[0] ? 'cur' : ''}"><i>${m.done ? '\u2713' : ''}</i><div><b>${esc(m.t)}</b>${m.done ? '' : `<p>${esc(m.d)}</p>${m === nextUp[0] ? stepList(m.steps) : how(m.steps)}`}</div></li>`).join('')}</ol>${past.length ? `<details class="more"><summary>${plural(past.length, 'step')} already done</summary><ol class="path">${past.map(m => `<li class="done"><i>\u2713</i><div><b>${esc(m.t)}</b></div></li>`).join('')}</ol></details>` : ''}</section></div><div>`);
   if (gp) out.push(`<section><h2>Gym</h2>${gp.pick ? `<p>Train <b>${gp.pick.stat}</b> next, at ${esc(gp.pick.best.name)}. Your target split is in Settings.</p>` : ''}<div class="split">${gp.rows.map(r => `<div class="${gp.pick && r.stat === gp.pick.stat ? 'pick' : ''}"><span>${cap(r.stat)}</span><b>${num(r.value)}</b><em><u style="width:${Math.min(100, r.have * 200)}%"></u><s style="left:${Math.min(100, r.want * 200)}%"></s></em><small>${Math.round(r.have * 100)}% now, ${Math.round(r.want * 100)}% target${r.best ? '. Best gym: ' + esc(r.best.name) : ''}</small></div>`).join('')}</div>${gp.next ? `<p>Next gym to unlock: <b>${esc(gp.next.name)}</b>, ${money(gp.next.cost)}.</p>` : ''}${stepList([['Open the gym.', URLS.gym, 'Gym'], ...(gp.pick ? [[`Use ${gp.pick.best.name} and train ${gp.pick.stat}.`]] : []), ['Come back here to see which stat is next.']])}</section>`);
   if (ed) out.push(`<section><h2>Education</h2><p>${ed.done} of ${ed.total} courses done.${ed.cur ? ` ${esc(ed.cur.name)} finishes in ${span(ed.until - now)}.` : ''}</p>${ed.open.length ? `<h3>Good next courses</h3><ul class="lines">${ed.open.slice(0, 5).map(x => `<li><b>${esc(x.name)}</b><span>${span(x.duration * 1000)}</span><p>${esc((x.rewards && x.rewards.effect) || x.group)}</p></li>`).join('')}</ul>` : ''}${stepList([['Open education.', URLS.edu, 'Education'], [ed.cur ? 'When your course finishes, start one from the list above.' : 'Start a course from the list above.']])}</section>`);
   if (u.workstats) out.push(`<section><h2>Work</h2><p>${u.job ? esc(`${u.job.position}, ${u.job.name}`) : 'No job yet.'}</p><p>Manual labor ${num(u.workstats.manual_labor)}, intelligence ${num(u.workstats.intelligence)}, endurance ${num(u.workstats.endurance)}.</p>${link(URLS.jobs, 'Open your job', 'btn small')}</section>`);
@@ -152,12 +169,12 @@ function viewProgress(now) {
   return out.join('') + '</div></div>';
 }
 function viewMoney() {
-  const u = D.user, g = D.g, t = travelPlan(g, set), sp = stockPlan(u, g), mu = museumPlan(g, D.inv), out = [];
+  const fs = fit(D, set), have = owned(D), u = D.user, g = D.g, t = travelPlan(g, fs), sp = stockPlan(u, g), mu = museumPlan(g, D.inv), out = [];
   const lvl = u.profile ? u.profile.level : 0;
-  out.push(`<div class="two"><div><section><h2>Best trips</h2><p>${lvl && lvl < 15 ? 'Travel opens at level 15. ' : ''}Profit with ${plural(+set.capacity || 10, 'item')}, ${esc(set.method.toLowerCase())} flights, at today\u2019s market value. Torn\u2019s API has no overseas stock levels, so check stock first.</p><div class="acts">${link(URLS.travelStock, 'Check stock', 'btn small')}${link(URLS.travel, 'Open travel', 'btn small ghost')}</div>${t.length ? `<ol class="trips">${t.map(x => `<li><b>${esc(x.country)}</b><b class="r">${money(x.hourly)}/h</b><p>${x.goods.slice(0, 3).map(i => `${esc(i.name)} +${money(i.gain)}`).join(', ')}</p><small>${span(x.trip * 6e4)} return, ${money(x.profit)} a trip, bring ${money(x.cash)}</small>${how(tripSteps(x))}</li>`).join('')}</ol>` : '<p>Waiting for item prices.</p>'}</section></div><div>`);
+  out.push(`<div class="two"><div><section><h2>Best trips</h2><p>${lvl && lvl < 15 ? 'Travel opens at level 15. ' : ''}Profit with ${plural(fs.capacity, 'item')}, ${esc(fs.method.toLowerCase())} flights, at today\u2019s market value. Torn\u2019s API has no overseas stock levels, so check stock first.</p><div class="acts">${link(URLS.travelStock, 'Check stock', 'btn small')}${link(URLS.travel, 'Open travel', 'btn small ghost')}</div>${t.length ? `<ol class="trips">${t.map(x => `<li><b>${esc(x.country)}</b><b class="r">${money(x.hourly)}/h</b><p>${x.goods.slice(0, 3).map(i => `${esc(i.name)} +${money(i.gain)}`).join(', ')}</p><small>${span(x.trip * 6e4)} return, ${money(x.profit)} a trip, bring ${money(x.cash)}</small>${how(tripSteps(x))}</li>`).join('')}</ol>` : '<p>Waiting for item prices.</p>'}</section></div><div>`);
   if (u.money) out.push(`<section><h2>Cash</h2><ul class="kv"><li><span>Wallet</span><b>${money(u.money.wallet)}</b></li>${u.money.vault ? `<li><span>Vault</span><b>${money(u.money.vault)}</b></li>` : ''}<li><span>Cayman bank, 0.5% a month</span><b>${money(u.money.cayman_bank)}</b></li><li><span>Bank</span><b>${u.money.city_bank ? money(u.money.city_bank.amount) : 'Nothing invested'}</b></li><li><span>Points</span><b>${num(u.money.points)}</b></li></ul><div class="acts">${link(URLS.bank, 'Bank', 'btn small')}${u.money.vault ? link(URLS.vault, 'Vault', 'btn small ghost') : ''}</div></section>`);
   const priced = sp.filter(s => s.roi).sort((a, b) => b.roi - a.roi), rest = sp.filter(s => !s.roi && !s.done);
-  if (sp.length) out.push(`<section><h2>Stock benefits</h2><p>Yearly return on the next block, from today\u2019s share price and item values. Benefits that have no market value are listed underneath.</p><ol class="trips">${priced.slice(0, 12).map(s => `<li><b>${esc(s.acr)}${s.inc ? `, ${plural(s.inc, 'block')} owned` : ''}</b><b class="r">${s.roi.toFixed(1)}%</b><p>${esc(s.desc)} every ${plural(s.freq, 'day')}</p><small>${s.ready ? 'Ready to collect now' : `${money(s.cost)} to reach the next block`}</small>${how(stockSteps(s, !(u.stocks || []).length))}</li>`).join('')}</ol>${rest.length ? `<details class="more"><summary>${plural(rest.length, 'other benefit')}</summary><ul class="lines">${rest.map(s => `<li><b>${esc(s.acr)}</b><span>${money(s.cost)}</span><p>${esc(s.desc)}</p>${how(stockSteps(s, !(u.stocks || []).length))}</li>`).join('')}</ul></details>` : ''}${link(URLS.stocks, 'Open stocks', 'btn small')}</section>`);
+  if (sp.length) out.push(`<section><h2>Stock benefits</h2><p>Yearly return on the next block, from today\u2019s share price and item values. Benefits that have no market value are listed underneath.</p><ol class="trips">${priced.slice(0, 12).map(s => `<li><b>${esc(s.acr)}${s.inc ? `, ${plural(s.inc, 'block')} owned` : ''}</b><b class="r">${s.roi.toFixed(1)}%</b><p>${esc(s.desc)} every ${plural(s.freq, 'day')}</p><small>${s.ready ? 'Ready to collect now' : `${money(s.cost)} to reach the next block`}</small>${how(stockSteps(s, have.ticker))}</li>`).join('')}</ol>${rest.length ? `<details class="more"><summary>${plural(rest.length, 'other benefit')}</summary><ul class="lines">${rest.map(s => `<li><b>${esc(s.acr)}</b><span>${money(s.cost)}</span><p>${esc(s.desc)}</p>${how(stockSteps(s, have.ticker))}</li>`).join('')}</ul></details>` : ''}${link(URLS.stocks, 'Open stocks', 'btn small')}</section>`);
   if (mu.length) out.push(`<section><h2>Museum sets</h2>${mu.map(m => `<p><b>${esc(m.name)}</b>: ${m.sets ? `${plural(m.sets, 'complete set')}, worth ${num(m.sets * m.points)} points.` : `${m.owned} of ${m.size} types.`} ${m.miss.length ? `${m.sets ? 'For another, get' : 'Missing'} ${m.miss.slice(0, 6).map(x => link(URLS.market + '#/market/view=search&itemID=' + x.id, esc(x.name))).join(', ')}${m.miss.length > 6 ? ` and ${m.miss.length - 6} more` : ''}.` : ''}</p>`).join('')}${stepList([['Buy the missing items named above, or bring them back from trips.', URLS.market, 'Item market'], ['Open the museum and trade in each complete set.', URLS.museum, 'Museum'], ['Use the points, or sell them.', URLS.pmarket, 'Points market']])}</section>`);
   return out.join('') + '</div></div>';
 }
@@ -168,7 +185,9 @@ const LINKS = [
   ['Faction and fights', [['Your faction', URLS.factions + '?step=your'], ['Organized crimes', URLS.oc], ['Armoury', URLS.armoury], ['Chain', URLS.chain], ['Bounties', URLS.bounties], ['Hospital', URLS.hospital], ['Jail', URLS.jail], ['Leveling targets', URLS.targets]]],
   ['City', [['City map', URLS.city], ['Bits \u2019n\u2019 Bobs', URLS.bits], ['Dump', URLS.dump], ['Wheels', URLS.wheel], ['Estate agents', URLS.estate], ['Newspaper', URLS.newspaper], ['Computer', URLS.pc], ['Forums', URLS.forums]]],
 ];
-const viewLinks = () => `<div class="groups">${LINKS.map(([h, l]) => `<section><h2>${h}</h2><div class="grid">${l.map(x => link(x[1], esc(x[0]))).join('')}</div></section>`).join('')}</div>`;
+const LOCKS = { [URLS.travel]: 15, [URLS.wheel]: 7, [URLS.auction]: 5, [URLS.joblist]: 3, [URLS.dump]: 2 };
+const locked = url => { const l = D.user.profile && D.user.profile.level, n = LOCKS[url]; return l && n > l ? `<small>Level ${n}</small>` : ''; };
+const viewLinks = () => `<div class="groups">${LINKS.map(([h, l]) => `<section><h2>${h}</h2><div class="grid">${l.map(x => link(x[1], esc(x[0]) + locked(x[1]))).join('')}</div></section>`).join('')}</div>`;
 function toolList() {
   const q = ($('toolq') ? $('toolq').value : '').trim().toLowerCase(), m = TOOLS.filter(t => (toolCat < 0 || t[4] === toolCat) && (!q || t.slice(0, 3).join(' ').toLowerCase().includes(q)));
   return m.length ? TOOL_CATS.map((c, i) => { const l = m.filter(t => t[4] === i); return l.length ? `<section><h2>${c}</h2><ul class="tools">${l.map(t => `<li>${link(t[3], esc(t[0]))}<small>${esc(t[1])}</small><p>${esc(t[2])}</p></li>`).join('')}</ul></section>` : ''; }).join('') : '<p>No tool matches. Try a shorter word, or search Torn Index.</p>';
@@ -189,7 +208,7 @@ function openSettings() {
   <label for="set-open">Open Torn links in</label><select id="set-open">${o(set.open, [['web', 'Browser'], ['pda', 'Torn PDA app']])}</select>
   <fieldset><legend>Suggest</legend>${ck('drugs', 'Xanax when the drug cooldown is clear')}${ck('points', 'Daily refills with points')}${ck('race', 'Racing')}${ck('stacking', 'I\u2019m saving energy for a happy jump (hides energy advice)')}</fieldset>
   <label for="set-cashLimit">Warn when my wallet goes over ($)</label><input id="set-cashLimit" type="number" inputmode="numeric" min="0" step="1000" value="${esc(set.cashLimit)}">
-  <fieldset><legend>Travel</legend><label for="set-method">Flight type</label><select id="set-method">${o(set.method, Object.keys(METHODS).map(m => [m, m]))}</select><label for="set-capacity">Items I can carry</label><input id="set-capacity" type="number" inputmode="numeric" min="1" max="100" value="${esc(set.capacity)}"></fieldset>
+  <fieldset><legend>Travel</legend><label for="set-method">Flight type</label><select id="set-method">${o(set.method, ['Auto', ...Object.keys(METHODS)].map(m => [m, m === 'Auto' ? 'Detect from my account' : m]))}</select><label for="set-capacity">Items I can carry (leave empty to detect)</label><input id="set-capacity" type="number" inputmode="numeric" min="1" max="100" value="${esc(set.capacity || '')}"></fieldset>
   <fieldset><legend>Target stat split (%)</legend><div class="four">${STATS.map(s => `<label for="split-${s}">${cap(s)}<input id="split-${s}" type="number" inputmode="numeric" min="0" max="100" value="${esc(set.split[s])}"></label>`).join('')}</div><div class="snz"><button type="button" data-split="25,25,25,25">Balanced</button><button type="button" data-split="20,30,20,30">Defense and dexterity</button><button type="button" data-split="30,20,30,20">Strength and speed</button></div></fieldset>
   <div class="acts"><button class="btn" value="save">Save</button><button class="btn ghost" value="cancel" formnovalidate>Cancel</button></div>
   ${key ? `<hr><p>Connected with a ${esc((D && D.key && D.key.type) || 'Torn')} key ending ${esc(key.slice(-3))}.</p><button type="button" class="btn ghost" data-act="forget">Remove key and saved data</button>` : ''}
@@ -198,7 +217,7 @@ function openSettings() {
 }
 function saveSettings() {
   const n = id => Number($(id).value);
-  set = { goal: $('set-goal').value, open: $('set-open').value, method: $('set-method').value, cashLimit: Math.max(0, n('set-cashLimit')), capacity: Math.min(100, Math.max(1, Math.round(n('set-capacity')) || 10)), split: Object.fromEntries(STATS.map(s => [s, Math.max(0, n('split-' + s))])) };
+  set = { v: 2, goal: $('set-goal').value, open: $('set-open').value, method: $('set-method').value, cashLimit: Math.max(0, n('set-cashLimit')), capacity: Math.min(100, Math.max(0, Math.round(n('set-capacity')) || 0)), split: Object.fromEntries(STATS.map(s => [s, Math.max(0, n('split-' + s))])) };
   for (const k of ['drugs', 'points', 'race', 'stacking']) set[k] = $('set-' + k).checked;
   if (!STATS.some(s => set.split[s])) set.split = { ...DEFAULTS.split };
   store.set('settings', set); render();
@@ -224,7 +243,7 @@ function render() {
   if (/^(newtask|toolq)$/.test(f || '') && $(f)) $(f).focus();
 }
 function tick() { if (D && tab === 'now') render(); }
-function forget() { run++; busy = false; ['key', 'c.info', 'c.inv', 'c.log', 'history', 'ticks', 'snooze', 'tasks'].forEach(store.del); key = null; D = null; err = ''; stopped = false; demo = false; if ($('dlg').open) $('dlg').close(); render(); scrollTo(0, 0); }
+function forget() { run++; busy = false; ['key', 'c.info', 'c.inv', 'c.log', 'c.extra', 'c.unlocks', 'c.daily', 'history', 'ticks', 'snooze', 'tasks'].forEach(store.del); key = null; D = null; err = ''; stopped = false; demo = false; if ($('dlg').open) $('dlg').close(); render(); scrollTo(0, 0); }
 
 document.addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return; const d = b.dataset;
@@ -250,7 +269,7 @@ document.addEventListener('submit', async e => {
   if (e.target.id === 'keyform') {
     const k = $('keyin').value.trim();
     if (!/^[A-Za-z0-9]{16}$/.test(k)) { $('keyerr').textContent = 'A Torn key is 16 letters and numbers. Check that you copied all of it.'; return; }
-    ['c.info', 'c.inv', 'c.log'].forEach(store.del); key = k; err = ''; render();
+    ['c.info', 'c.inv', 'c.log', 'c.extra', 'c.unlocks', 'c.daily'].forEach(store.del); key = k; err = ''; render();
     if (await refresh(true)) store.set('key', k); else if (!D) { key = null; render(); }
   }
 });
