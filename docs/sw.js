@@ -1,4 +1,4 @@
-const V = 'next-move-6d4cc63efc', FILES = ['./', 'manifest.webmanifest', 'icon.png'];
+const V = 'next-move-bc400695cb', FILES = ['./', 'manifest.webmanifest', 'icon.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(V).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== V).map(x => caches.delete(x)))).then(() => self.clients.claim())));
 // Only this site's own files are cached. Torn API answers are never touched.

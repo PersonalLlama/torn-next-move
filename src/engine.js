@@ -10,6 +10,10 @@ const URLS = {
   market: T + 'page.php?sid=ItemMarket', bazaar: T + 'bazaar.php', pmarket: T + 'pmarket.php', properties: T + 'properties.php', estate: T + 'estateagents.php', wheel: T + 'page.php?sid=spinTheWheel',
   bounties: T + 'bounties.php', auction: T + 'amarket.php', trade: T + 'trade.php', church: T + 'church.php', dump: T + 'dump.php', forums: T + 'forums.php', hof: T + 'halloffame.php', calendar: T + 'calendar.php', newspaper: T + 'newspaper.php', pc: T + 'pc.php', bits: T + 'shops.php?step=bitsnbobs', armoury: T + 'factions.php?step=your#/tab=armoury', targets: 'https://oran.pw/baldrstargets/', ffs: 'https://ffscouter.com', travelStock: 'https://tornstats.com/travel',
 };
+Object.assign(URLS, { armouryMed: URLS.armoury + '&start=0&sub=medical', armouryDrugs: URLS.armoury + '&start=0&sub=drugs', cans: T + 'item.php#energy-d-items', rentals: T + 'properties.php?step=rentalmarket', recruit: T + 'forums.php?p=forums&f=24&b=0&a=0' });
+const the = c => (/^(United Kingdom|UAE|Cayman Islands)$/.test(c) ? 'the ' : '') + c;
+const itemUrl = id => URLS.market + '#/market/view=search&itemID=' + id;
+const stockUrl = (id, tab) => URLS.stocks + '&stockID=' + id + '&tab=' + tab;
 const STATS = ['strength', 'defense', 'speed', 'dexterity'];
 // One-way standard flight minutes and fare, from the Torn wiki. Airstrip about 70%, business about 30%.
 const FLIGHTS = {
@@ -95,7 +99,7 @@ function stockPlan(u, g) {
     const missing = Math.max(0, needTotal - have), val = b.passive ? null : benefitValue(b.description, g);
     const done = b.passive && have >= b.requirement;
     return { id: s.id, name: s.name, acr: s.acronym, desc: b.description, passive: b.passive, freq: b.frequency, inc, have, done, ready: !!(mine && mine.bonus.available),
-      cost: missing * s.market.price, block: step * s.market.price, val, roi: val && b.frequency ? val / b.frequency * 365 / (step * s.market.price) * 100 : null, worth: have * s.market.price, daysLeft: mine && !mine.bonus.available && inc ? mine.bonus.frequency - mine.bonus.progress : null };
+      need: missing, cost: missing * s.market.price, block: step * s.market.price, val, roi: val && b.frequency ? val / b.frequency * 365 / (step * s.market.price) * 100 : null, worth: have * s.market.price, daysLeft: mine && !mine.bonus.available && inc ? mine.bonus.frequency - mine.bonus.progress : null };
   });
 }
 function travelPlan(g, set) {
@@ -108,6 +112,14 @@ function travelPlan(g, set) {
     out.push({ country: c, trip, goods, cap, profit, hourly: profit / trip * 60, cash: goods[0].buy * cap });
   }
   return out.sort((a, b) => b.hourly - a.hourly);
+}
+function tripSteps(t) {
+  const x = t.goods[0];
+  return [[`Check that ${x.name} is in stock in ${the(t.country)}.`, URLS.travelStock, 'Overseas stock'], [`Bring about ${money(t.cash)} to buy ${t.cap}.`], [`Open the travel page, choose ${the(t.country)} and fly.`, URLS.travel, 'Travel'], [`When you land, buy ${t.cap} \u00d7 ${x.name}.${t.goods[1] ? ` If it is sold out, buy ${t.goods[1].name}.` : ''}`, URLS.home, 'Torn home'], ['Fly home and sell them.', itemUrl(x.id), x.name + ' prices']];
+}
+function stockSteps(s, first) {
+  if (s.ready) return [[`Open ${s.acr} and collect: ${s.desc}.`, stockUrl(s.id, 'dividend'), s.acr]];
+  return [...(first ? [['Buy a Stock Ticker for 50 points, if you don\u2019t have one yet.', URLS.points, 'Points']] : []), [`Get ${money(s.cost)} ready.`], [`Open ${s.name} and buy ${num(s.need)} shares.`, stockUrl(s.id, 'owned'), s.acr], [s.passive ? 'Keep them. The benefit starts after 7 days.' : `Keep them, and collect every ${plural(s.freq, 'day')}.`]];
 }
 function museumPlan(g, inv) {
   if (!g.museum || !inv) return [];
@@ -135,104 +147,119 @@ function advise(D, set, now) {
   const B = u.bars || {}, E = bar(B.energy, D.t, now), N = bar(B.nerve, D.t, now), H = bar(B.happy, D.t, now), L = bar(B.life, D.t, now);
   const cd = k => u.cooldowns ? Math.max(0, D.t + u.cooldowns[k] * 1000 - now) : null;
   const reset = nextReset(now) - now, late = reset < 3 * 36e5, boost = (goal, n) => set.goal === goal ? n : 0;
+  // Each step is [what to do, link, link label]. The first link is also the quick "Go" link.
   // where: 'torn' needs you free in the city; 'any' works wherever you are.
-  const add = (id, score, title, why, btn, url, where = 'torn', alt) => out.push({ id, score, title, why, btn, url, where, alt });
+  const add = (id, score, title, why, steps, where = 'torn') => { const f = steps.find(s => s[1]); out.push({ id, score, title, why, steps, url: f[1], btn: f[2], where }); };
   const M = u.money, cash = M ? M.wallet : 0, pts = M ? M.points : 0;
   const count = re => inv && g.items ? g.items.reduce((a, i) => a + (re.test(i.name) ? inv[i.id] || 0 : 0), 0) : null;
+  const item = re => (g.items || []).find(i => re.test(i.name));
 
-  if (P.state === 'Hospital') add('hospital', 97, 'Get out of hospital', `You are out in ${P.until ? span(P.until - now) : 'a while'}. A medical item cuts the time${cd('medical') ? `, and your medical cooldown is ${span(cd('medical'))}` : ''}.`, 'Open medical items', URLS.medical, 'any');
-  if (P.state === 'Jail') add('jail', 97, 'You are in jail', `You are out in ${P.until ? span(P.until - now) : 'a while'}. You can wait, pay bail, or ask to be busted.`, 'Open the jail', URLS.jail, 'any');
+  if (P.state === 'Hospital') add('hospital', 97, 'Get out of hospital', `You are out in ${P.until ? span(P.until - now) : 'a while'}${cd('medical') ? `. Your medical cooldown is ${span(cd('medical'))}` : ''}.`, [
+    ['Open your medical items.', URLS.medical, 'Medical items'], ['Use one. Stronger items take more time off.'], ['Repeat until you are out, or wait if your medical cooldown is full.'], ...(u.faction ? [['None left? Look in your faction\u2019s armoury.', URLS.armouryMed, 'Medical armoury']] : [])], 'any');
+  if (P.state === 'Jail') add('jail', 97, 'Get out of jail', `You are out in ${P.until ? span(P.until - now) : 'a while'}.`, [
+    ['Open the jail and find your name.', URLS.jail, 'Jail'], ['Ask a friend or your faction to bust you or pay your bail.', URLS.messages, 'Messages'], ['Or wait. You are released when the timer ends.']], 'any');
+  const inCayman = P.state === 'Abroad' && P.country === 'Cayman Islands', bankIt = M && cash > set.cashLimit;
   if (P.state === 'Abroad') {
-    const c = travelPlan(g, set).find(x => x.country === P.country), n = c && c.goods.slice(0, 2).map(x => `${x.name} (${money(x.gain)} each)`).join(' or ');
-    add('abroad', 96, `Stock up in ${P.country}, then fly home`, n ? `Best margins here are ${n}, if they are in stock.` : 'Fill your travel slots before you leave.', 'Open Torn', URLS.home, 'any');
+    const c = travelPlan(g, set).find(x => x.country === P.country), n = c && c.goods.slice(0, 2).map(x => `${x.name} (${money(x.gain)} profit each)`).join(' or ');
+    add('abroad', 96, `Stock up in ${the(P.country)}, then fly home`, n ? `Best margins here: ${n}.` : 'Fill your travel slots before you leave.', [
+      ['Open Torn. It shows the country you are in.', URLS.home, 'Torn home'], [n ? `Buy ${n}, if in stock, until your slots are full.` : 'Buy items until your slots are full.'], ['Choose to travel back to Torn.', URLS.home, 'Torn home'], ['After you land, sell what you brought.', URLS.market, 'Item market']], 'any');
   }
 
   const gp = gymPlan(u, g, set);
   if (E && !set.stacking) {
     const r = E.cur / E.max, left = E.fullAt - now, boosted = H && H.cur > H.max && E.cur >= 25;
     let s = r >= 1 ? 94 : r >= 0.75 || left < 36e5 ? 78 : r >= 0.35 ? 46 : 0;
-    const fight = early || set.goal === 'level';
-    if (s && fight) add('energy-attack', s + 1, `Spend ${num(E.cur)} energy on attacks`, `${r >= 1 ? 'Your bar is full, so you are losing regeneration. ' : ''}Each attack costs 25. Pick high-level targets with lower stats than yours, and leave them for the most experience.`, 'Find targets', URLS.targets, 'torn', gp && gp.pick ? ['Train instead', URLS.gym] : null);
+    const fight = early || set.goal === 'level', hits = Math.floor(E.cur / 25);
+    if (s && fight && hits) add('energy-attack', s + 1, `Spend ${num(E.cur)} energy on attacks`, `${r >= 1 ? 'Your bar is full, so you are losing regeneration. ' : ''}You have enough for ${plural(hits, 'attack')}, at 25 energy each.`, [
+      ['Open the levelling list and pick a high-level target with lower stats than yours.', URLS.targets, 'Target list'], ['Open their profile from the list and check that their status is Okay.'], ['Attack. If you win, choose to leave them, which gives the most experience.'], [`Repeat up to ${plural(hits, 'time')}.`], ['Losing fights? Train instead.', URLS.gym, 'Gym']]);
     if (boosted) s = 99;
     if (s && (!fight || boosted)) {
-      const pk = gp && gp.pick, cost = pk ? pk.best.energy_cost : 0, reps = cost ? Math.floor(E.cur / cost) : 0;
-      const quarter = 9e5 - now % 9e5;
+      const pk = gp && gp.pick, cost = pk ? pk.best.energy_cost : 0, reps = cost ? Math.floor(E.cur / cost) : 0, quarter = 9e5 - now % 9e5;
       const why = [boosted ? `Happy is above its maximum and drops back in ${span(quarter)}, so train now.` : r >= 1 ? 'Your bar is full, so you are losing regeneration.' : `Full in ${span(left)}.`];
-      if (pk) { why.push(`${cap(pk.stat)} is furthest behind your target split.`); if (pk.best.id !== gp.active.id) why.push(`Switch from ${gp.active.name} first.`); if (reps) why.push(`Enough for ${plural(reps, 'train')}.`); }
-      add('energy-gym', s + boost('stats', 3), pk ? `Train ${pk.stat} at ${pk.best.name}` : `Spend ${num(E.cur)} energy in the gym`, why.join(' '), 'Open the gym', URLS.gym);
+      if (pk) why.push(`${cap(pk.stat)} is furthest behind your target split.`);
+      add('energy-gym', s + boost('stats', 3), pk ? `Train ${pk.stat} at ${pk.best.name}` : `Spend ${num(E.cur)} energy in the gym`, why.join(' '), [
+        ['Open the gym.', URLS.gym, 'Gym'], ...(pk && pk.best.id !== gp.active.id ? [[`Switch from ${gp.active.name} to ${pk.best.name}.`]] : []), [pk ? `Find ${pk.stat}${reps ? ` and enter ${num(reps)} ${reps === 1 ? 'train' : 'trains'}` : ''}.` : 'Pick a stat and enter how many trains you want.'], ['Train until your energy is gone.']]);
     }
   }
   if (N) {
     const r = N.cur / N.max, s = r >= 1 ? 92 : r >= 0.7 || N.fullAt - now < 36e5 ? 74 : r >= 0.4 ? 42 : 0;
-    if (s) add('nerve', s, `Spend ${num(N.cur)} nerve on crimes`, r >= 1 ? 'Your bar is full, so you are losing regeneration. Steady crimes also raise your maximum nerve.' : `Full in ${span(N.fullAt - now)}. Steady crimes raise your maximum nerve over time.`, 'Open crimes', URLS.crimes);
+    if (s) add('nerve', s, `Spend ${num(N.cur)} nerve on crimes`, `${r >= 1 ? 'Your bar is full, so you are losing regeneration.' : `Full in ${span(N.fullAt - now)}.`} Steady crimes raise your maximum nerve over time.`, [
+      early ? ['Open Search for Cash, a common first crime.', URLS.crimes + '#/searchforcash', 'Search for Cash'] : ['Open crimes and pick the one you are building up.', URLS.crimes, 'Crimes'], [early ? 'Pick the greenest area.' : 'Choose the safest option that still pays, because failing costs progress.'], ['Repeat until your nerve is nearly gone.']]);
   }
   if (u.refills && set.points) {
     const can = pts >= 30, need = can ? `Costs 30 of your ${num(pts)} points.` : `Costs 30 points and you have ${num(pts)}.`, when = `The daily refill resets in ${span(reset)}.`;
+    const buy = can ? [] : [[`Buy at least ${num(30 - pts)} points.`, URLS.pmarket, 'Points market']];
     if (!u.refills.energy && E && !set.stacking) {
-      if (E.cur <= E.max * 0.2) add('refill-e', can ? (late ? 90 : 72) : 34, 'Refill your energy', `${need} ${when}`, can ? 'Open points' : 'Buy points', can ? URLS.points : URLS.pmarket);
-      else if (late && can) add('refill-e', 70, 'Empty your energy, then refill it', `A refill only tops you up to your maximum. ${when}`, 'Open points', URLS.points);
+      if (E.cur <= E.max * 0.2) add('refill-e', can ? (late ? 90 : 72) : 34, 'Refill your energy', `${need} ${when}`, [...buy, ['Open the points page and choose the energy refill.', URLS.points, 'Points'], early ? ['Spend the new energy on attacks.', URLS.targets, 'Target list'] : ['Spend the new energy in the gym.', URLS.gym, 'Gym']]);
+      else if (late && can) add('refill-e', 70, 'Empty your energy, then refill it', `A refill only tops you up to your maximum. ${when}`, [early ? ['Spend your energy on attacks first.', URLS.targets, 'Target list'] : ['Spend your energy in the gym first.', URLS.gym, 'Gym'], ['Open the points page and choose the energy refill.', URLS.points, 'Points'], ['Spend the new energy too.']]);
     }
-    if (!u.refills.nerve && N && N.max >= 30 && N.cur <= N.max * 0.2 && can) add('refill-n', late ? 68 : 44, 'Refill your nerve', `${need} ${when}`, 'Open points', URLS.points);
+    if (!u.refills.nerve && N && N.max >= 30 && N.cur <= N.max * 0.2 && can) add('refill-n', late ? 68 : 44, 'Refill your nerve', `${need} ${when}`, [['Open the points page and choose the nerve refill.', URLS.points, 'Points'], ['Spend the new nerve on crimes.', URLS.crimes, 'Crimes']]);
   }
   if (cd('drug') === 0 && set.drugs && !early && E && E.cur + 250 <= 1000) {
-    const x = count(/^xanax$/i);
-    add('drug', (x ? 71 : 52) + boost('stats', 6), 'Your drug cooldown is clear', `Xanax gives 250 energy and a 6 to 8 hour cooldown. It can overdose, which empties your bars.${x ? ` You have ${num(x)}.` : x === 0 ? ' You have none, so check your faction armoury or the market.' : ''}`, x === 0 ? 'Open the market' : 'Open your drugs', x === 0 ? URLS.market : URLS.drugs, 'torn', u.faction ? ['Faction armoury', URLS.armoury] : null);
+    const x = count(/^xanax$/i), xi = item(/^xanax$/i), mk = xi ? itemUrl(xi.id) : URLS.market;
+    const src = u.faction ? ['Look for Xanax in your faction\u2019s armoury.', URLS.armouryDrugs, 'Drug armoury'] : null;
+    add('drug', (x ? 71 : 52) + boost('stats', 6), 'Take a Xanax', `Your drug cooldown is clear. Xanax gives 250 energy and a 6 to 8 hour cooldown. It can overdose, which empties your bars.${x ? ` You have ${num(x)}.` : x === 0 ? ' You have none.' : ''}`, [
+      ...(x ? [] : [...(src ? [src] : []), [src ? 'None there? Buy one.' : 'Buy one.', mk, 'Xanax on the market']]), ['Open your drugs and take one Xanax.', URLS.drugs, 'Your drugs'], ['Spend the energy in the gym.', URLS.gym, 'Gym']]);
   }
   if (cd('booster') === 0) {
     const c = count(/^can of /i), bx = count(/feathery hotel coupon/i);
-    if (c || bx) add('booster', 40 + boost('stats', 6), 'Use an energy booster', `Your booster cooldown is clear and you have ${plural((c || 0) + (bx || 0), 'energy item')}.`, 'Open boosters', URLS.boosters);
+    if (c || bx) add('booster', 40 + boost('stats', 6), 'Use an energy booster', `Your booster cooldown is clear and you have ${plural((c || 0) + (bx || 0), 'energy item')}.`, [c ? ['Open your energy drinks and use one.', URLS.cans, 'Energy drinks'] : ['Spend your energy first, because the coupon only refills your bar.', URLS.gym, 'Gym'], ...(c ? [] : [['Open your boosters and use the Feathery Hotel Coupon.', URLS.boosters, 'Boosters']]), ['Spend the energy in the gym.', URLS.gym, 'Gym']]);
   }
   const ed = eduPlan(u, g);
   if (u.education && (!u.education.current || u.education.current.until * 1000 <= now) && !(ed && !ed.open.length)) {
     const x = ed && ed.open[0];
-    add('education', 91, 'Start a course', x ? `Nothing is running. ${x.name} is a good next one: ${span(x.duration * 1000)}${x.prerequisites.cost ? ', ' + money(x.prerequisites.cost) : ''}.` : 'Nothing is running, and courses give permanent bonuses.', 'Open education', URLS.edu);
+    add('education', 91, x ? `Start ${x.name}` : 'Start a course', `No course is running, and courses give permanent bonuses.${x ? ` This one takes ${span(x.duration * 1000)}${x.prerequisites.cost ? ' and costs ' + money(x.prerequisites.cost) : ''}.` : ''}`, [
+      ['Open education.', URLS.edu, 'Education'], [x ? `Open the ${x.group} category and pick ${x.name}.` : 'Pick a category, then a course that is unlocked.'], ['Start the course. It runs while you are away.']]);
   }
-  if (M && cash > set.cashLimit) {
-    const there = P.state === 'Abroad' && P.country === 'Cayman Islands', trip = FLIGHTS['Cayman Islands'][0] * 2 * (METHODS[set.method] || 1);
-    if (there) add('cash', 98, `Deposit ${money(cash)} in the Cayman bank`, 'You are already here, so bank it before you fly home.', 'Open Torn', URLS.home, 'any');
-    else if (early) add('cash', 88, `Move ${money(cash)} off your hands`, 'Money in your wallet can be mugged. The Cayman bank needs travel, which opens at level 15, so use the city bank or stocks for now.', 'Open the bank', URLS.bank, 'torn', ['Open stocks', URLS.stocks]);
-    else add('cash', 88, `Bank ${money(cash)} in the Cayman Islands`, `Money in your wallet can be mugged. The flight there and back takes about ${span(trip * 6e4)}.`, 'Open travel', URLS.travel, 'torn', ['Open stocks', URLS.stocks]);
+  if (bankIt) {
+    const trip = FLIGHTS['Cayman Islands'][0] * 2 * (METHODS[set.method] || 1);
+    if (inCayman) add('cash', 98, `Deposit ${money(cash)} in the Cayman bank`, 'Do this before you fly home. It earns 0.5% a month on the lowest balance you hold that month, so leave it in for whole months when you can.', [['Open Torn. It shows the Cayman Islands while you are there.', URLS.home, 'Torn home'], ['Open the bank there and deposit your cash.'], ['Then travel back to Torn.', URLS.home, 'Torn home']], 'any');
+    else if (early) add('cash', 88, `Move ${money(cash)} off your hands`, 'Money in your wallet can be mugged. The Cayman bank needs travel, which opens at level 15.', [['Open the city bank.', URLS.bank, 'Bank'], ['Invest what you won\u2019t need until the term ends.'], ['Put the rest in stocks, which you can sell at any time in Torn.', URLS.stocks, 'Stocks']]);
+    else add('cash', 88, `Bank ${money(cash)} in the Cayman Islands`, `Money in your wallet can be mugged. The Cayman bank pays 0.5% a month on the lowest balance you hold that month. The flight there and back takes about ${span(trip * 6e4)}.`, [
+      ['Open the travel page and choose the Cayman Islands.', URLS.travel, 'Travel'], [`Fly there${set.method === 'Standard' ? '. A standard ticket costs $10,000' : ''}.`], ['When you land, open the bank there and deposit your cash.', URLS.home, 'Torn home'], ['Buy items to resell, then fly home.'], ['Can\u2019t fly now? Park the money in stocks. Selling costs a 0.1% fee and prices can fall.', URLS.stocks, 'Stocks']]);
   }
   if (M && (!M.city_bank || !M.city_bank.amount || M.city_bank.until * 1000 <= now)) {
     const matured = M.city_bank && M.city_bank.amount && M.city_bank.until * 1000 <= now, liquid = cash + (M.vault || 0);
-    if (matured) add('bank', 86, 'Collect your bank investment', `${money(M.city_bank.amount + (M.city_bank.profit || 0))} has matured. Collect it and invest again.`, 'Open the bank', URLS.bank);
-    else if (liquid >= 1e6) add('bank', 58 + boost('money', 14), 'Start a bank investment', `You have ${money(liquid)} in cash and vault, and nothing invested. Longer terms pay a better rate, but the money is locked in.`, 'Open the bank', URLS.bank);
+    if (matured) add('bank', 86, 'Collect your bank investment', `${money(M.city_bank.amount + (M.city_bank.profit || 0))} has matured.`, [['Open the bank and collect your money.', URLS.bank, 'Bank'], ['Choose a new term and invest again, so that it keeps earning.']]);
+    else if (liquid >= 1e6) add('bank', 58 + boost('money', 14), 'Start a bank investment', `You have ${money(liquid)} in cash${M.vault ? ' and vault' : ''}, and nothing invested. Longer terms pay a better rate, but the money is locked in.`, [
+      ...(M.vault > cash ? [['Take the money out of your vault.', URLS.vault, 'Vault']] : []), ['Open the bank.', URLS.bank, 'Bank'], ['Choose how long you can go without the money.'], ['Enter the amount and invest.']]);
   }
   const sp = stockPlan(u, g), ready = sp.filter(s => s.ready);
-  if (ready.length) add('dividend', 84, `Collect ${plural(ready.length, 'stock benefit')}`, `${ready.map(s => s.acr).join(', ')} ${ready.length === 1 ? 'is' : 'are'} ready. The next one doesn\u2019t start counting until you collect.`, 'Open stocks', URLS.stocks, 'any');
+  if (ready.length) add('dividend', 84, `Collect ${plural(ready.length, 'stock benefit')}`, 'The next one doesn\u2019t start counting until you collect.', [...ready.map(s => [`Open ${s.name} (${s.acr}) and collect: ${s.desc}.`, stockUrl(s.id, 'dividend'), s.acr]), ['Got an item? Use it or sell it.', URLS.items, 'Your items']]);
   if ('faction' in u) {
-    if (!u.faction) add('faction', 64, 'Join a faction', 'A faction gives you organized crimes, shared supplies and permanent bonuses.', 'Browse factions', URLS.factions, 'any');
+    if (!u.faction) add('faction', 64, 'Join a faction', 'A faction gives you organized crimes, shared supplies and permanent bonuses.', [['Look for factions that are recruiting.', URLS.recruit, 'Recruitment forum'], ['Check that they take your level and are active every day.'], ['Open the faction\u2019s page and apply.'], ['Watch for their answer.', URLS.events, 'Events']], 'any');
     else if ('organizedCrime' in u) {
       const oc = u.organizedCrime;
-      if (!oc) add('oc', 82, 'Join an organized crime', 'You are not in one. They pay out while you do other things.', 'Open faction crimes', URLS.oc);
+      if (!oc) add('oc', 82, 'Join an organized crime', 'You are not in one. They pay out while you do other things.', [['Open your faction\u2019s crimes and look at those recruiting.', URLS.oc, 'Faction crimes'], ['Pick the open role with the best success chance for you.'], ['Join it, and check whether the role needs an item.'], ['Need an item? Look in the armoury first.', URLS.armoury, 'Armoury']]);
       else if (oc.slots) {
         const me = oc.slots.find(s => s.user && u.profile && s.user.id === u.profile.id), it = me && me.item_requirement;
-        if (it && !it.is_available) { const nm = (g.items || []).find(i => i.id === it.id); add('oc-item', 85, `Get ${nm ? nm.name : 'the item'} for your organized crime`, `Your role as ${me.position} in ${oc.name} needs it${oc.ready_at ? `, and the crime is ready in ${span(oc.ready_at * 1000 - now)}` : ''}.`, 'Open the market', nm ? URLS.market + '#/market/view=search&itemID=' + nm.id : URLS.market, 'torn', ['Faction armoury', URLS.armoury]); }
+        if (it && !it.is_available) { const nm = (g.items || []).find(i => i.id === it.id), n = nm ? nm.name : 'the item'; add('oc-item', 85, `Get ${n} for your organized crime`, `Your role as ${me.position} in ${oc.name} needs it${oc.ready_at && oc.ready_at * 1000 > now ? `, and the crime is ready in ${span(oc.ready_at * 1000 - now)}` : ''}.`, [['Look in your faction\u2019s armoury, or ask a leader for one.', URLS.armoury, 'Armoury'], [`Not there? Buy ${n}.`, nm ? itemUrl(nm.id) : URLS.market, nm ? nm.name : 'Item market'], ['Open the crime and check that your role shows the item.', URLS.oc, 'Faction crimes']]); }
       }
     }
   }
-  if ('job' in u && !u.job) add('job', 80, 'Get a job', 'City jobs and companies pay daily and raise your work stats.', 'Open city jobs', URLS.cityjobs, 'torn', ['Company list', URLS.joblist]);
+  if ('job' in u && !u.job) add('job', 80, 'Get a job', 'City jobs and companies pay daily and raise your work stats.', [['Open city jobs.', URLS.cityjobs, 'City jobs'], ['Pick one whose work stats you meet, and start.'], ['Later, look for a company with a high star rating.', URLS.joblist, 'Company list']]);
   if (u.missions) {
-    const cs = (u.missions.givers || []).flatMap(x => x.contracts || []), acc = cs.filter(c => c.status === 'Accepted'), av = cs.filter(c => c.status === 'Available');
+    const cs = (u.missions.givers || []).flatMap(x => (x.contracts || []).map(c => ({ ...c, by: x.name }))), acc = cs.filter(c => c.status === 'Accepted'), av = cs.filter(c => c.status === 'Available');
     if (acc.length) {
-      const soon = acc.filter(c => c.expires_at).sort((a, b) => a.expires_at - b.expires_at)[0], left = soon ? soon.expires_at * 1000 - now : Infinity;
-      add('missions', left < 864e5 ? 76 : 48, `Finish ${plural(acc.length, 'mission')}`, soon ? `"${soon.title}" expires in ${span(left)}.` : 'You have accepted contracts open.', 'Open missions', URLS.missions);
-    } else if (av.length) add('missions', 50, `Accept ${plural(av.length, 'new mission')}`, 'Missions pay cash and credits for exclusive rewards.', 'Open missions', URLS.missions);
+      const soon = acc.filter(c => c.expires_at).sort((a, b) => a.expires_at - b.expires_at)[0], left = soon ? soon.expires_at * 1000 - now : Infinity, one = soon || acc[0];
+      add('missions', left < 864e5 ? 76 : 48, `Finish ${plural(acc.length, 'mission')}`, soon ? `"${soon.title}" expires in ${span(left)}.` : 'You have accepted contracts open.', [[`Open missions and choose "${one.title}"${one.by ? ` from ${one.by}` : ''}.`, URLS.missions, 'Missions'], ['Read the task and do it.'], ['Go back and complete the mission to get your reward.', URLS.missions, 'Missions']]);
+    } else if (av.length) add('missions', 50, `Accept ${plural(av.length, 'new mission')}`, 'Missions pay cash and credits for exclusive rewards.', [['Open missions.', URLS.missions, 'Missions'], [`Read "${av[0].title}" and accept it if you can do it in time.`], ['Do the task, then go back to complete it.']]);
   }
-  if (u.merits && u.merits.available > 0) add('merits', 66, `Spend ${plural(u.merits.available, 'merit')}`, 'Unspent merits do nothing. Education length is a strong first pick, because it saves time on every course.', 'Open merits', URLS.awards, 'any');
+  if (u.merits && u.merits.available > 0) add('merits', 66, `Spend ${plural(u.merits.available, 'merit')}`, 'Unspent merits do nothing.', [['Open awards and go to the merits section.', URLS.awards, 'Awards'], ['Pick an upgrade. Education Length is a strong first pick: 2% off every course for each level.'], ['Confirm the upgrade. Each level costs one more merit than the last.']], 'any');
   const ms = museumPlan(g, inv).filter(m => m.sets > 0);
-  if (ms.length) { const p = ms.reduce((a, m) => a + m.sets * m.points, 0); add('museum', 47 + boost('money', 14), `Trade ${plural(ms.reduce((a, m) => a + m.sets, 0), 'museum set')}`, `Worth ${num(p)} points${g.point ? ', about ' + money(p * g.point) : ''}.`, 'Open the museum', URLS.museum); }
+  if (ms.length) { const p = ms.reduce((a, m) => a + m.sets * m.points, 0); add('museum', 47 + boost('money', 14), `Trade ${plural(ms.reduce((a, m) => a + m.sets, 0), 'museum set')}`, `Worth ${num(p)} points${g.point ? ', about ' + money(p * g.point) : ''}.`, [['Open the museum.', URLS.museum, 'Museum'], [`Trade in: ${ms.map(m => `${m.name} \u00d7 ${m.sets}`).join(', ')}.`], ['Keep the points for refills, or sell them.', URLS.pmarket, 'Points market']]); }
   if (lvl >= 15 && P.state === 'Okay') {
     const t = travelPlan(g, set)[0], busy = (E && E.cur / E.max > 0.35) || (N && N.cur / N.max > 0.4);
-    add('travel', (busy ? 30 : 45) + boost('money', 22), t ? `Fly to ${t.country}` : 'Take a trip', t ? `Up to about ${money(t.profit)} with ${t.cap} \u00d7 ${t.goods[0].name}, ${span(t.trip * 6e4)} there and back.${busy ? ' Use your energy and nerve first.' : ''} Check stock before you leave.` : 'Flowers and plushies sell for more at home.', 'Open travel', URLS.travel, 'torn', ['Check stock', URLS.travelStock]);
+    add('travel', (busy ? 30 : 45) + boost('money', 22), t ? `Fly to ${the(t.country)}` : 'Take a trip', t ? `Up to about ${money(t.profit)} with ${t.cap} \u00d7 ${t.goods[0].name}, ${span(t.trip * 6e4)} there and back.` : 'Flowers and plushies sell for more at home.', [
+      ...(busy ? [['Use your energy first.', early ? URLS.targets : URLS.gym, early ? 'Target list' : 'Gym'], ['Use your nerve too.', URLS.crimes, 'Crimes']] : []), ...(t ? tripSteps(t) : [['Check what is in stock abroad.', URLS.travelStock, 'Overseas stock'], ['Open the travel page and fly.', URLS.travel, 'Travel'], ['Fill your slots, fly home and sell.', URLS.market, 'Item market']])]);
   }
-  if (B.chain && B.chain.current >= 10 && B.chain.timeout > 0 && D.t + B.chain.timeout * 1000 > now) add('chain', 73, `Your faction is on a ${num(B.chain.current)} chain`, `It breaks in ${span(D.t + B.chain.timeout * 1000 - now)} without a hit.`, 'Open the chain', URLS.chain);
-  if (L && L.cur < L.max * 0.5 && P.state === 'Okay') add('life', 41, 'Heal up', `You are at ${num(L.cur)} of ${num(L.max)} life, which makes you an easy target.`, 'Open medical items', URLS.medical);
-  if (set.race && u.icons && !u.icons.some(i => i.id === 17)) add('race', 26, 'Join a race', 'Racing runs in the background and builds your racing skill.', 'Open the raceway', URLS.racing);
+  if (B.chain && B.chain.current >= 10 && B.chain.timeout > 0 && D.t + B.chain.timeout * 1000 > now) add('chain', 73, `Your faction is on a ${num(B.chain.current)} chain`, `It breaks in ${span(D.t + B.chain.timeout * 1000 - now)} without a hit.`, [['Open the chain and check whether leaders want hits now.', URLS.chain, 'Chain'], ['Find a target you can beat.', URLS.ffs, 'FFScouter'], ['Attack. Each hit costs 25 energy.']]);
+  if (L && L.cur < L.max * 0.5 && P.state === 'Okay') add('life', 41, 'Heal up', `You are at ${num(L.cur)} of ${num(L.max)} life, which makes you an easy target.`, [['Open your medical items.', URLS.medical, 'Medical items'], ['Use one, and repeat until your life is close to full.']]);
+  if (set.race && u.icons && !u.icons.some(i => i.id === 17)) add('race', 26, 'Join a race', 'Racing runs in the background and builds your racing skill.', [['Open the raceway.', URLS.racing, 'Raceway'], ['Join the official race and pick the car that suits the track.'], ['Carry on playing. The race runs by itself.']]);
   if (u.notifications) {
     const n = u.notifications;
-    if (n.messages) add('messages', 33, `Read ${plural(n.messages, 'message')}`, 'Unread mail is waiting.', 'Open messages', URLS.messages, 'any');
-    if (n.events >= 5) add('events', 20, `Check ${plural(n.events, 'event')}`, 'New events since you last looked.', 'Open events', URLS.events, 'any');
+    if (n.messages) add('messages', 33, `Read ${plural(n.messages, 'message')}`, 'Unread mail is waiting.', [['Open your messages.', URLS.messages, 'Messages'], ['Read and answer. Never send anyone your password or API key.']], 'any');
+    if (n.events >= 5) add('events', 20, `Check ${plural(n.events, 'event')}`, 'New events since you last looked.', [['Open your events.', URLS.events, 'Events'], ['Look for attacks, payouts and faction news.']], 'any');
   }
   out.sort((a, b) => b.score - a.score);
   const free = P.state === 'Okay';
@@ -243,7 +270,7 @@ function cap(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
 function upcoming(D, set, now) {
   const u = D.user, r = advise(D, set, now), P = r.place, out = [];
   const add = (at, what, url) => { if (at && at > now) out.push({ at, what, url }); };
-  if (P.until) add(P.until, P.state === 'Traveling' ? `Land in ${P.country}` : P.state === 'Jail' ? 'Out of jail' : 'Out of hospital', URLS.home);
+  if (P.until) add(P.until, P.state === 'Traveling' ? `Land in ${the(P.country)}` : P.state === 'Jail' ? 'Out of jail' : 'Out of hospital', URLS.home);
   if (r.bars.energy) add(r.bars.energy.fullAt, 'Energy full', URLS.gym);
   if (r.bars.nerve) add(r.bars.nerve.fullAt, 'Nerve full', URLS.crimes);
   for (const [k, n, l] of [['drug', 'Drug cooldown ends', URLS.drugs], ['booster', 'Booster cooldown ends', URLS.boosters], ['medical', 'Medical cooldown ends', URLS.medical]]) if (r.cd[k]) add(now + r.cd[k], n, l);
@@ -256,18 +283,19 @@ function upcoming(D, set, now) {
 }
 function milestones(D, set) {
   const u = D.user, g = D.g || {}, out = [], lvl = u.profile ? u.profile.level : 0, tot = u.battlestats ? STATS.reduce((a, s) => a + u.battlestats[s].value, 0) : 0;
-  const gp = gymPlan(u, g, set), add = (done, t, d, url) => out.push({ done: !!done, t, d, url });
-  if (u.education) add(u.education.current || u.education.complete.length, 'Keep a course running', 'Biochemistry and Intravenous Therapy are a common start, then Sports Science for gym gains.', URLS.edu);
-  if ('job' in u) add(u.job, 'Hold a job', 'Work stats open better companies later.', URLS.cityjobs);
-  if (u.battlestats) add(tot >= 1000, 'Reach 1,000 total battle stats', 'About 250 in each, enough to start winning fights.', URLS.gym);
-  if ('faction' in u) add(u.faction, 'Join an active faction', 'Look for organized crimes, supplies and help with levelling.', URLS.factions);
-  add(lvl >= 15, 'Reach level 15', 'Opens travel, a steady source of money. Many guides avoid drugs until then.', URLS.targets);
-  if (u.money) add(u.money.city_bank && u.money.city_bank.amount, 'Put money in the bank', 'Fixed return with no risk of being mugged.', URLS.bank);
-  if (u.stocks) add(u.stocks.some(s => s.bonus.increment > 0), 'Own your first benefit block', 'Pays out on a schedule for as long as you hold it.', URLS.stocks);
-  if (u.battlestats) add(tot >= 1e5, 'Reach 100,000 total battle stats', 'Better gyms matter most here. Train before you unlock anything else.', URLS.gym);
-  if (gp && gp.next) add(false, `Unlock ${gp.next.name}`, `Membership costs ${money(gp.next.cost)}. Gyms unlock as you train.`, URLS.gym);
-  if (u.profile && u.profile.property) add(/private island/i.test(u.profile.property.name), 'Live on a Private Island', 'More happy means better gym gains. Renting is cheaper to start.', URLS.estate);
-  if (u.battlestats) add(tot >= 1e7, 'Reach 10 million total battle stats', 'Specialist gyms and happy jumps come into play.', URLS.gym);
+  const gp = gymPlan(u, g, set), ed = eduPlan(u, g), add = (done, t, d, steps) => out.push({ done: !!done, t, d, steps });
+  const pick = gp && gp.pick, train = [['Open the gym.', URLS.gym, 'Gym'], ...(pick ? [[`Use ${pick.best.name} and train ${pick.stat}.`]] : [['Train your lowest stat.']]), ['Come back each time your energy fills.']];
+  if (u.education) add(u.education.current || u.education.complete.length, 'Keep a course running', 'Biochemistry and Intravenous Therapy are a common start, then Sports Science for gym gains.', [['Open education.', URLS.edu, 'Education'], [ed && ed.open[0] ? `Start ${ed.open[0].name}.` : 'Start any unlocked course.']]);
+  if ('job' in u) add(u.job, 'Hold a job', 'Work stats open better companies later.', [['Open city jobs.', URLS.cityjobs, 'City jobs'], ['Start one whose work stats you meet.']]);
+  if (u.battlestats) add(tot >= 1000, 'Reach 1,000 total battle stats', 'About 250 in each, enough to start winning fights.', train);
+  if ('faction' in u) add(u.faction, 'Join an active faction', 'Look for organized crimes, supplies and help with levelling.', [['Browse recruiting factions.', URLS.recruit, 'Recruitment forum'], ['Open one that takes your level, and apply.']]);
+  add(lvl >= 15, 'Reach level 15', 'Opens travel, a steady source of money. Many guides avoid drugs until then.', [['Pick a high-level target with low stats.', URLS.targets, 'Target list'], ['Attack, and leave them if you win.'], ['Repeat with all of your energy each day.']]);
+  if (u.money) add(u.money.city_bank && u.money.city_bank.amount, 'Put money in the bank', 'Fixed return with no risk of being mugged.', [['Open the bank.', URLS.bank, 'Bank'], ['Choose a term, enter an amount and invest.']]);
+  if (u.stocks) { const b = stockPlan(u, g).filter(s => !s.done).sort((a, c) => a.cost - c.cost)[0]; add(u.stocks.some(s => s.bonus.increment > 0), 'Own your first benefit block', 'Pays out on a schedule for as long as you hold it.', b ? [[`The cheapest block right now is ${b.name}: ${b.desc}.`], ...stockSteps(b, !u.stocks.length)] : [['Open stocks.', URLS.stocks, 'Stocks'], ['Buy enough shares of one stock to reach its benefit.']]); }
+  if (u.battlestats) add(tot >= 1e5, 'Reach 100,000 total battle stats', 'Better gyms matter most here.', train);
+  if (gp && gp.next) add(false, `Unlock ${gp.next.name}`, 'Gyms unlock as you train.', [['Open the gym and keep training until it unlocks.', URLS.gym, 'Gym'], [`Buy the membership for ${money(gp.next.cost)}.`, URLS.gym, 'Gym'], ['Switch to it.']]);
+  if (u.profile && u.profile.property) add(/private island/i.test(u.profile.property.name), 'Live on a Private Island', 'More happy means better gym gains. Renting is cheaper to start.', [['Compare islands to rent.', URLS.rentals, 'Rental market'], ['Look for high happy, and check the daily cost and length.'], ['Rent it, then move in.', URLS.properties, 'Your properties']]);
+  if (u.battlestats) add(tot >= 1e7, 'Reach 10 million total battle stats', 'Specialist gyms and happy jumps come into play.', train);
   return out;
 }
-if (typeof module !== 'undefined') module.exports = { advise, upcoming, milestones, bar, stockPlan, travelPlan, museumPlan, eduPlan, gymPlan, benefitValue, DEFAULTS, money, span, nextReset };
+if (typeof module !== 'undefined') module.exports = { tripSteps, stockSteps, URLS, advise, upcoming, milestones, bar, stockPlan, travelPlan, museumPlan, eduPlan, gymPlan, benefitValue, DEFAULTS, money, span, nextReset };

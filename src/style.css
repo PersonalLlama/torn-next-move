@@ -53,3 +53,12 @@ nav button{flex:1;min-height:60px;background:none;border:0;border-top:4px solid 
 @media(max-width:859px){.now,.now>div{display:contents}main{display:flex;flex-direction:column}main>*{flex:none}.now .hero{order:-2}.now .status{order:-1}}
 .more .then li:first-child{border-top:1px solid var(--line)}
 .more>summary{text-decoration:underline;text-underline-offset:3px}
+.howto{counter-reset:s;margin:10px 0 6px}.howto li,.then .howto li,.trips .howto li,.lines .howto li,.path .howto li,.checks .howto li{counter-increment:s;display:grid;grid-template-columns:28px minmax(0,1fr) auto;gap:2px 10px;align-items:center;border:0;padding:5px 0;min-height:0}
+.howto li::before{content:counter(s);width:26px;height:26px;border-radius:50%;display:grid;place-items:center;font-weight:800;font-size:15px;line-height:1;background:var(--line);color:var(--ink)}
+.howto span{font-size:16px;line-height:1.35}.howto a,.checks .howto a,.path .howto a{min-height:44px;display:inline-flex;align-items:center;padding:4px 12px;border:1px solid var(--soft);border-radius:8px;font-weight:700;font-size:15px;line-height:1.2;text-decoration:none;max-width:42vw}
+.hero .howto{margin:16px 0 8px}.hero .howto li::before{background:#ffffff2e;color:#fff}.hero .howto span{font-size:17px}.hero .howto a{background:#fff;color:#1d1917;border-color:#fff;min-height:48px}
+.how{grid-column:1/-1;flex:1}.how summary{font-size:15px;text-decoration:underline}.checks .how summary{font-size:16px;font-weight:500;text-decoration:none}.how summary::after{content:"";width:7px;height:7px;border:solid var(--soft);border-width:0 2px 2px 0;transform:rotate(45deg);margin:-4px 0 0 10px;flex:none}.how[open]>summary::after{transform:rotate(-135deg);margin-top:4px}.checks li:has(.how[open]){align-items:flex-start}.checks li:has(.how[open])>:is(i,input){margin-top:10px}
+.trips li:first-child .howto b{font-size:inherit}
+@media(min-width:860px){.howto a,.checks .howto a,.path .howto a{max-width:200px}}
+.then>li{position:relative}.then>li>.go{position:absolute;top:6px;right:0}.then>li>details>summary{padding-right:68px}
+@media(max-width:600px){.howto a,.checks .howto a,.path .howto a{max-width:32vw}}
