@@ -63,3 +63,4 @@ nav button{flex:1;min-height:60px;background:none;border:0;border-top:4px solid 
 .then>li{position:relative}.then>li>.go{position:absolute;top:6px;right:0}.then>li>details>summary{padding-right:68px}
 @media(max-width:600px){.howto a,.checks .howto a,.path .howto a{max-width:32vw}}
 .grid a small{margin-left:auto;padding-left:8px;font-weight:500;font-size:14px;color:var(--soft);flex:none}
+#summary{width:100%;font:14px/1.5 monospace;padding:10px;border:1px solid var(--line);background:transparent;color:inherit}

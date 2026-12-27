@@ -22,7 +22,7 @@ const FLIGHTS = {
 };
 const METHODS = { Standard: 1, Airstrip: 0.7, 'Private jet (WLT)': 0.5, 'Business class': 0.3 };
 const DEFAULTS = {
-  goal: 'balanced', drugs: true, points: true, race: true, stacking: false, cashLimit: 1e7, keep: 1e6, capacity: 0, method: 'Auto',
+  goal: 'balanced', drugs: true, points: true, race: true, stacking: false, cashLimit: 1e7, keep: 1e6, buyName: '', buyAmount: 0, buyDate: '', capacity: 0, method: 'Auto',
   split: { strength: 25, defense: 25, speed: 25, dexterity: 25 }, open: 'web',
 };
 
@@ -176,7 +176,34 @@ function eduPlan(u, g) {
 }
 
 // ---- Money advisor: where every dollar sits, what it earns, and what to move ----
-const BANK_CAP = 2e9, CAYMAN = 6; // Cayman: 0.5% a month
+const DAY = 864e5;
+// Yearly Cayman rate: 0.5% a month, raised by the Excursion faction special and the oil rig job special.
+function caymanRate(u) {
+  const has = (k, re) => ((u.perks && u.perks[k]) || []).some(p => re.test(p));
+  return 6 * (has('faction', /offshore|cayman/i) ? 1.25 : 1) * (has('job', /offshore|cayman|tax haven/i) ? 1.1 : 1);
+}
+// '45m', '1.2b' or '45,000,000' to a number.
+function parseMoney(t) {
+  const m = /^\s*\$?\s*([\d.,]+)\s*([kmb])?/i.exec(String(t || '')); if (!m) return 0;
+  return Math.max(0, Math.round((parseFloat(m[1].replace(/,/g, '')) || 0) * ({ k: 1e3, m: 1e6, b: 1e9 }[(m[2] || '').toLowerCase()] || 1)));
+}
+// A purchase the player is saving for, from Settings.
+function planned(set) {
+  if (!(set.buyAmount > 0)) return null;
+  const at = Date.parse((set.buyDate || '') + 'T12:00:00Z');
+  return { name: set.buyName || 'your purchase', amount: set.buyAmount, at: at || null };
+}
+// What the current home has, and what could still be added.
+function homeInfo(u, g) {
+  const p = u.property; if (!p || !p.property) return null;
+  const type = (g.homes || []).find(h => h.id === p.property.id), has = p.modifications || [], kind = m => (/(Vault|Pool|Interior Modification)$/.exec(m) || [m])[0], missing = [];
+  if (type) for (const k of new Set(type.modifications.map(kind))) { // Vaults, pools and interiors come in sizes, listed smallest first. Only the best one counts.
+    const all = type.modifications.filter(m => kind(m) === k), top = all[all.length - 1], mine = has.find(m => kind(m) === k);
+    if (!has.includes(top)) missing.push(mine ? `${top} (has ${mine})` : top);
+  }
+  const staff = (p.staff || []).filter(s => s.amount > 0);
+  return { name: p.property.name, happy: p.happy, has, missing, known: !!type, staff, noStaff: type ? type.staff.filter(s => !staff.some(x => x.type === s)) : [], upkeep: p.upkeep ? p.upkeep.property + p.upkeep.staff : null, value: p.market_price, mine: p.owner && u.profile ? p.owner.id === u.profile.id : null };
+}
 const term = d => d < 28 ? plural(Math.round(d / 7), 'week') : plural(Math.round(d / 30), 'month');
 // Bank rates with this account's Bank Interest merits (+5% each) and the TCI stock benefit (+10%).
 function bankTerms(u, g) {
@@ -185,42 +212,51 @@ function bankTerms(u, g) {
   return (g.bank || []).filter(b => b.rate > 0).map(b => ({ days: b.days, rate: b.rate * bonus })).sort((a, b) => b.rate - a.rate);
 }
 // Spends cash on the best return first. The bank takes one investment at a time.
-function allot(cash, sp, terms, bankFree, skip) {
+function allot(cash, sp, terms, bankFree, skip, limit, cay) {
   const st = sp.filter(s => !s.passive && s.val && s.freq && !skip.has(s.id)).map(s => ({ s, inc: s.inc, have: s.have, year: s.val * 365 / s.freq })), top = terms[0], moves = [];
   const next = x => { const need = Math.max(1, x.s.req * (2 ** (x.inc + 1) - 1) - x.have), cost = need * x.s.price; return { x, need, cost, rate: x.year / cost * 100 }; };
   let left = cash, free = bankFree && !!top, target = null;
   for (let i = 0; i < 20; i++) {
-    const all = st.map(next).sort((a, b) => b.rate - a.rate), buy = all.find(o => o.cost <= left);
+    const all = st.map(next).sort((a, b) => b.rate - a.rate), buy = all.find(o => o.cost <= left && o.rate > cay);
     if (free && left >= 1e5 && (!buy || top.rate >= buy.rate)) {
       // Close to a better stock block? Then don't lock the money away for long.
       const aim = all.filter(o => o.cost > left && o.rate > top.rate).sort((a, b) => a.cost - b.cost)[0], short = terms.find(t => t.days <= 14);
-      const t = aim && short && left >= aim.cost / 2 ? short : top, amount = Math.min(left, BANK_CAP);
+      const t = aim && short && left >= aim.cost / 2 ? short : top, amount = Math.min(left, limit);
       moves.push({ kind: 'bank', amount, days: t.days, rate: t.rate, year: amount * t.rate / 100, short: t !== top }); left -= amount; free = false; continue;
     }
     if (!buy) break;
     moves.push({ kind: 'stock', s: buy.x.s, need: buy.need, amount: buy.cost, rate: buy.rate, year: buy.x.year });
     left -= buy.cost; buy.x.have += buy.need; buy.x.inc++;
   }
-  const floor = top ? top.rate : CAYMAN;
+  const floor = bankFree && top ? top.rate : cay; // a busy bank is no alternative
   target = st.map(next).filter(o => o.cost > left && o.rate > floor).sort((a, b) => a.cost - b.cost)[0] || null;
   return { moves, left, year: moves.reduce((a, m) => a + m.year, 0), target: target && { s: target.x.s, need: target.need, cost: target.cost, rate: target.rate, short: target.cost - left } };
 }
 function moneyPlan(D, set, now) {
-  const u = D.user, g = D.g || {}, M = u.money;
+  const u = D.user, g = D.g || {}, M = u.money, buy = planned(set);
   if (!M || !g.bank || !g.stocks) return null;
-  const sp = stockPlan(u, g), terms = bankTerms(u, g), places = [], sources = [], later = [], skip = new Set(), lvl = u.profile ? u.profile.level : 0;
+  const CAYMAN = caymanRate(u), sp = stockPlan(u, g), terms = bankTerms(u, g), places = [], sources = [], later = [], skip = new Set(), lvl = u.profile ? u.profile.level : 0;
   const cb = M.city_bank && M.city_bank.amount ? M.city_bank : null, matured = !!cb && cb.until * 1000 <= now, bankFree = !cb || matured, keep = Math.min(set.keep, M.wallet + (M.vault || 0));
+  const limit = cb && cb.amount > 2e9 ? 3e9 : 2e9; // $3b only with the oil rig special
   const put = (name, amount, rate, note, url) => { if (amount > 0) places.push({ name, amount, rate, note, url }); };
   put('Wallet', M.wallet, 0, 'Can be mugged', URLS.bank);
   put('Vault', M.vault, 0, 'Safe, but earns nothing', URLS.vault);
   const fm = M.faction ? M.faction.money : 0; put('Faction balance', fm, 0, 'Safe, but earns nothing', URLS.factions + '?step=your');
-  put('Cayman bank', M.cayman_bank, CAYMAN, 'No term, but you have to fly there', URLS.travel);
+  put('Cayman bank', M.cayman_bank, CAYMAN, buy && M.cayman_bank ? `${money(Math.min(M.cayman_bank, buy.amount))} of it is set aside for ${buy.name}` : 'No term, but you have to fly there', URLS.travel);
   if (cb) put('City bank', cb.amount + (matured ? cb.profit || 0 : 0), matured ? 0 : cb.profit && cb.duration ? cb.profit / cb.amount * 365 / cb.duration * 100 : cb.interest_rate, matured ? 'Finished, so it earns nothing now' : `Locked for ${span(cb.until * 1000 - now)}`, URLS.bank);
   let cash = Math.max(0, M.wallet + (M.vault || 0) - keep) + (matured ? cb.amount + (cb.profit || 0) : 0);
+  // Money for a planned purchase stays out of the plan. The Cayman bank covers it first, because it can be withdrawn at any time.
+  let hold = null;
+  if (buy) {
+    const cay = Math.min(M.cayman_bank || 0, buy.amount), home = Math.min(cash, buy.amount - cay); cash -= home;
+    const soon = cb && !matured && buy.at && cb.until * 1000 <= buy.at ? cb.amount + (cb.profit || 0) : 0, short = Math.max(0, buy.amount - cay - home - soon - fm);
+    hold = { ...buy, cay, home, soon, short };
+  }
+  const spareCay = (M.cayman_bank || 0) - (hold ? hold.cay : 0), spareFm = Math.max(0, fm - (hold ? Math.max(0, buy.amount - hold.cay - hold.home - hold.soon) : 0));
   // Money that could move, with what it earns where it is now.
   const cand = [];
-  if (fm > 0) cand.push({ kind: 'faction', amount: fm, year: 0 });
-  if (M.cayman_bank > 0 && (!lvl || lvl >= 15)) cand.push({ kind: 'cayman', amount: M.cayman_bank, year: M.cayman_bank * CAYMAN / 100 });
+  if (spareFm > 0) cand.push({ kind: 'faction', amount: spareFm, year: 0 });
+  if (spareCay > 0 && (!lvl || lvl >= 15)) cand.push({ kind: 'cayman', amount: spareCay, year: spareCay * CAYMAN / 100 });
   for (const s of sp.filter(x => x.have > 0)) {
     const blocks = s.passive ? (s.done ? s.req : 0) : s.req * (2 ** s.inc - 1), spare = Math.max(0, s.have - blocks), year = s.val && s.freq ? s.val * 365 / s.freq : 0;
     put(s.name, blocks * s.price, year ? year * s.inc / (blocks * s.price) * 100 : null, year ? `Pays ${s.desc}${s.inc > 1 ? ` \u00d7 ${s.inc}` : ''} every ${plural(s.freq, 'day')}` : `Held for: ${s.desc}`, stockUrl(s.id, 'owned'));
@@ -232,18 +268,25 @@ function moneyPlan(D, set, now) {
       if (s.ready || s.daysLeft >= s.freq - 2) cand.push(c); else later.push(c);
     }
   }
-  const run = (c, sk) => allot(c, sp, terms, bankFree, sk);
+  const run = (c, sk) => allot(c, sp, terms, bankFree, sk, limit, CAYMAN);
   let best = run(cash, skip);
-  const better = c => { const sk = c.s ? new Set([...skip, c.s.id]) : skip, r = run(cash + c.amount, sk); return { c, r, sk, gain: r.year - best.year - c.year }; };
-  const worth = x => x.gain >= Math.max(5e5, x.c.amount * 0.03);
+  const better = c => { const sk = c.s ? new Set([...skip, c.s.id]) : skip, r = run(cash + c.amount, sk); // Cayman money with nowhere better to go simply stays there.
+    const stay = c.kind === 'cayman' ? Math.min(r.left, c.amount) : 0;
+    return { c, r, sk, used: c.amount - stay, gain: r.year - best.year - c.year + stay * CAYMAN / 100 }; };
+  const worth = x => x.gain >= Math.max(5e5, x.used * 0.03);
   for (let i = 0; i < 6; i++) {
     const x = cand.filter(c => !sources.includes(c) && !(c.s && (skip.has(c.s.id) || best.moves.some(m => m.s === c.s)))).map(better).filter(worth).sort((a, b) => b.gain - a.gain)[0];
     if (!x) break;
     sources.push(x.c); cash += x.c.amount; x.sk.forEach(id => skip.add(id)); best = x.r;
   }
+  const cs = sources.find(c => c.kind === 'cayman');
+  if (cs) { const stay = Math.min(best.left, cs.amount); best.left -= stay; cs.amount -= stay; cs.year = cs.amount * CAYMAN / 100; if (cs.amount < 1) sources.splice(sources.indexOf(cs), 1); }
   const wait = later.filter(c => !skip.has(c.s.id) && !best.moves.some(m => m.s === c.s)).map(better).filter(worth).sort((a, b) => b.gain - a.gain)[0];
   const total = places.reduce((a, p) => a + p.amount, 0), year = places.reduce((a, p) => a + p.amount * (p.rate || 0) / 100, 0);
   const gain = best.year - sources.filter(c => c.kind !== 'spare').reduce((a, c) => a + c.year, 0);
+  // Interest is paid on the month's lowest balance, so a withdrawal just before month end throws that month away.
+  const d = new Date(now), monthEnd = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1), lost = cs ? cs.year / 12 : 0;
+  const waitMonth = cs && cs.amount >= 1 && lost > (gain + cs.year) * (monthEnd - now) / DAY / 365 ? { at: monthEnd, lost } : null;
   const options = [...terms.map(t => ({ name: `City bank, ${term(t.days)}`, rate: t.rate, cost: 0, url: URLS.bank })), { name: 'Cayman bank', rate: CAYMAN, cost: 0, url: URLS.travel },
     ...sp.filter(s => !s.passive && s.val && s.freq).map(s => ({ name: `${s.acr}, ${s.inc ? 'next' : 'first'} block`, rate: s.val * 365 / s.freq / Math.max(s.price, s.cost) * 100, cost: s.cost, url: stockUrl(s.id, 'owned') }))].sort((a, b) => b.rate - a.rate);
   const steps = [];
@@ -252,7 +295,7 @@ function moneyPlan(D, set, now) {
     if (M.vault > 0) steps.push([`Take ${money(M.vault)} out of your vault.`, URLS.vault, 'Vault']);
     for (const c of sources) {
       if (c.kind === 'faction') steps.push([`Ask your faction\u2019s banker for your ${money(c.amount)}.`, URLS.factions + '?step=your', 'Your faction']);
-      if (c.kind === 'cayman') steps.push([`Fly to the Cayman Islands and withdraw ${money(c.amount)}. Fly straight home, because it can be mugged once you land.`, URLS.travel, 'Travel']);
+      if (c.kind === 'cayman') steps.push([`${waitMonth ? `Wait for the new month, in ${span(monthEnd - now)}. Withdrawing sooner costs up to ${money(lost)} of interest. Then fly` : 'Fly'} to the Cayman Islands and withdraw ${money(c.amount)}. Fly straight home, because it can be mugged once you land.`, URLS.travel, 'Travel']);
       if (c.kind === 'block' && c.s.ready) steps.push([`Collect ${c.s.desc} from ${c.s.name} first, so you don\u2019t lose it.`, stockUrl(c.s.id, 'dividend'), c.s.acr]);
       if (c.s) steps.push([`Sell ${num(c.shares)} ${c.kind === 'spare' ? 'spare ' : ''}shares of ${c.s.name} for about ${money(c.amount)}. ${c.kind === 'spare' ? 'They don\u2019t count towards a payout.' : 'The money earns more elsewhere.'}`, stockUrl(c.s.id, 'owned'), c.s.acr]);
     }
@@ -263,7 +306,50 @@ function moneyPlan(D, set, now) {
     }
     if (best.moves.some(m => m.kind === 'stock')) steps.push(['Come back to collect each payout. This page tells you when one is ready.']);
   }
-  return { places, total, year, rate: total ? year / total * 100 : 0, sources, moves: best.moves, moved: best.moves.reduce((a, m) => a + m.amount, 0), left: best.left, inHand: Math.min(M.wallet, best.left + keep), gain, target: best.target, wait: wait && { s: wait.c.s, days: wait.c.s.daysLeft, gain: wait.gain }, options, steps, bankUntil: bankFree ? null : cb.until * 1000 };
+  return { places, total, year, rate: total ? year / total * 100 : 0, sources, hold, waitMonth, caymanRate: CAYMAN, moves: best.moves, moved: best.moves.reduce((a, m) => a + m.amount, 0), left: best.left, inHand: Math.min(M.wallet, best.left + keep), gain, target: best.target, wait: wait && { s: wait.c.s, days: wait.c.s.daysLeft, gain: wait.gain }, options, steps, bankUntil: bankFree ? null : cb.until * 1000 };
+}
+// Plain text about the account, to paste into a chat. Leaves out the key, name and player id.
+function accountSummary(D, set, now) {
+  const u = D.user, g = D.g || {}, f = fit(D, set), p = moneyPlan(D, set, now), h = homeInfo(u, g), ed = eduPlan(u, g), out = [], $ = n => '$' + num(n), M = u.money;
+  const add = (k, v) => { if (v !== null && v !== undefined && v !== '') out.push(`${k}: ${v}`); };
+  out.push(`Torn account summary, ${new Date(now).toISOString().slice(0, 16).replace('T', ' ')} Torn time`);
+  if (u.profile) add('Level', `${u.profile.level}, ${plural(u.profile.age || 0, 'day')} old`);
+  if (u.bars) add('Maximum bars', ['energy', 'nerve', 'happy', 'life'].filter(k => u.bars[k]).map(k => `${k} ${num(u.bars[k].maximum)}`).join(', '));
+  if (u.battlestats) add('Battle stats', STATS.map(s => `${s} ${num(u.battlestats[s].value)}`).join(', '));
+  if (u.workstats) add('Work stats', `manual ${num(u.workstats.manual_labor)}, intelligence ${num(u.workstats.intelligence)}, endurance ${num(u.workstats.endurance)}`);
+  if (h) { add('Home', `${h.name}${h.mine == null ? '' : h.mine ? ', owned' : ', not in your name'}, happy ${num(h.happy)}${h.upkeep != null ? `, upkeep ${$(h.upkeep)} a day` : ''}`); add('Home upgrades', h.has.join(', ') || 'none'); if (h.known) add('Upgrades missing', h.missing.join(', ') || 'none'); add('Home staff', h.staff.map(s => `${s.type} ${s.amount}`).join(', ') || 'none'); }
+  if (M) { add('Wallet', $(M.wallet)); add('Vault', $(M.vault)); add('Cayman bank', $(M.cayman_bank)); if (M.faction) add('Faction balance', $(M.faction.money)); add('City bank', M.city_bank && M.city_bank.amount ? `${$(M.city_bank.amount)}, profit ${$(M.city_bank.profit)}, ${M.city_bank.until * 1000 > now ? `${span(M.city_bank.until * 1000 - now)} left` : 'finished'}` : 'nothing invested'); add('Points', num(M.points)); }
+  if (u.networth) add('Networth', $(u.networth.total));
+  const sp = stockPlan(u, g).filter(s => s.have > 0); if (u.stocks) add('Stocks', sp.map(s => `${s.acr} ${num(s.have)} shares worth ${$(s.worth)} (${s.passive ? (s.done ? 'benefit active' : 'below the benefit') : plural(s.inc, 'block')}${s.ready ? ', ready to collect' : s.daysLeft != null && !s.passive ? `, pays in ${plural(s.daysLeft, 'day')}` : ''})`).join('; ') || 'none');
+  const terms = bankTerms(u, g); if (terms.length) add('Bank rates with my bonuses', terms.map(t => `${term(t.days)} ${t.rate.toFixed(1)}%`).join(', '));
+  if (p) { add('Best stock blocks', p.options.filter(o => o.cost).slice(0, 8).map(o => `${o.name} ${o.rate.toFixed(1)}% for ${money(o.cost)}`).join('; ')); if (p.hold) add('Set aside', `${$(p.hold.amount)} for ${p.hold.name}${p.hold.at ? ` on ${new Date(p.hold.at).toISOString().slice(0, 10)}` : ''}`); add('Plan shown', p.steps.length ? p.steps.map((s, i) => `${i + 1}) ${s[0]}`).join(' ') : 'nothing to move'); }
+  if (u.merits) { const nm = id => ((g.merits || []).find(m => m.id === id) || {}).name || `merit ${id}`; add('Merits', `${u.merits.available} to spend; ${(u.merits.upgrades || []).filter(m => m.level).map(m => `${nm(m.id)} ${m.level}`).join(', ') || 'no upgrades'}`); }
+  if (ed) add('Education', `${ed.done} of ${ed.total} done${ed.cur ? `, now ${ed.cur.name}` : ', nothing running'}`);
+  if (u.skills) add('Crime skills', u.skills.filter(s => s.level > 1).map(s => `${s.name} ${Math.floor(s.level)}`).join(', ') || 'none yet');
+  if ('job' in u) add('Job', u.job ? u.job.position : 'none');
+  if ('faction' in u) add('Faction', u.faction ? 'yes' : 'none');
+  add('Travel', `${f.method}, ${plural(f.capacity, 'item')}`);
+  if (u.perks) for (const k of Object.keys(u.perks)) if (u.perks[k] && u.perks[k].length) add(`Perks, ${k}`, u.perks[k].join('; '));
+  // The rest helps with planning. Each part is skipped if the key can't read it.
+  if (u.job && u.job.rating != null) add('Company', `${u.job.rating} stars, ${plural(u.job.days_in_company || 0, 'day')} there`);
+  if (u.jobpoints) add('Job points', [...Object.entries(u.jobpoints.jobs || {}), ...(u.jobpoints.companies || []).map(c => [c.company.name, c.points])].filter(x => x[1]).map(x => `${x[0]} ${num(x[1])}`).join(', ') || 'none');
+  if (u.faction) add('Faction position', `${u.faction.position}, ${plural(u.faction.days_in_faction || 0, 'day')}`);
+  if ('organizedCrime' in u) add('Organized crime', u.organizedCrime ? `${u.organizedCrime.name}${u.organizedCrime.ready_at ? u.organizedCrime.ready_at * 1000 > now ? `, ready in ${span(u.organizedCrime.ready_at * 1000 - now)}` : ', ready' : ''}` : 'none');
+  if (u.gym && g.gyms) { const gp = gymPlan(u, g, set); if (gp) add('Gym', `${gp.active.name}${gp.next ? `, next unlock ${gp.next.name}` : ''}`); }
+  if (u.cooldowns) add('Cooldowns', ['drug', 'booster', 'medical'].map(k => `${k} ${u.cooldowns[k] ? span(u.cooldowns[k] * 1000) : 'clear'}`).join(', '));
+  if (u.refills) add('Refills used today', ['energy', 'nerve', 'token'].filter(k => u.refills[k]).join(', ') || 'none');
+  if (u.missions) add('Mission credits', num(u.missions.credits));
+  if (u.properties) add('Properties', u.properties.map(x => `${x.name} (${x.mine ? 'owned' : 'not in your name'}${x.status ? `, ${x.status.replace('_', ' ')}` : ''}, happy ${num(x.happy)}, value ${money(x.value)})`).slice(0, 15).join('; ') || 'none');
+  if (u.equipment) add('Equipped', u.equipment.join(', ') || 'nothing');
+  if (D.inv && g.items) add('Items held (flowers, plushies, drugs, energy drinks, boosters)', g.items.filter(i => D.inv[i.id]).map(i => `${i.name} \u00d7 ${num(D.inv[i.id])}`).join(', ') || 'none');
+  if (u.networth && u.networth.items) { const n = u.networth; for (const k of ['money', 'items', 'assets']) add(`Networth, ${k}`, Object.entries(n[k] || {}).filter(x => x[1]).map(x => `${x[0].replace(/_/g, ' ')} ${$(x[1])}`).join(', ') || 'nothing'); }
+  if (g.education && u.education) { const c = g.education.flatMap(x => x.courses), did = new Set(u.education.complete); add('Courses done', c.filter(x => did.has(x.id)).map(x => x.name).join(', ') || 'none'); if (ed) add('Courses open next', ed.open.slice(0, 8).map(x => x.name).join(', ') || 'none'); }
+  if (g.stocks) add('All stock blocks', stockPlan(u, g).map(s => `${s.acr} ${s.done ? 'done' : money(s.cost)} for ${s.desc}`).join('; '));
+  if (g.items) add('Best trips', travelPlan(g, f).slice(0, 5).map(t => `${t.country} ${money(t.profit)} in ${span(t.trip * 6e4)}`).join('; '));
+  if (D.pstats) { const flat = (o, k) => Object.entries(o).flatMap(([a, v]) => v && typeof v === 'object' ? flat(v, k + a.replace(/_/g, ' ') + ' ') : typeof v === 'number' && v ? [`${k}${a.replace(/_/g, ' ')} ${num(v)}`] : []); for (const k of Object.keys(D.pstats)) { const v = D.pstats[k]; if (v && typeof v === 'object') add(`Stats, ${k.replace(/_/g, ' ')}`, flat(v, '').join(', ')); } }
+  add('Helper settings', `goal ${set.goal}, wallet warning ${$(set.cashLimit)}, cash kept ${$(set.keep)}, Xanax ${set.drugs ? 'on' : 'off'}, point refills ${set.points ? 'on' : 'off'}, racing ${set.race ? 'on' : 'off'}, saving energy ${set.stacking ? 'yes' : 'no'}`);
+  add('Current suggestions', advise(D, set, now).now.slice(0, 10).map((a, i) => `${i + 1}) ${a.title}`).join(' '));
+  return out.join('\n');
 }
 function advise(D, set, now) {
   set = fit(D, set); const own = owned(D);
@@ -338,11 +424,12 @@ function advise(D, set, now) {
       ['Open education.', URLS.edu, 'Education'], [x ? `Open the ${x.group} category and pick ${x.name}.` : 'Pick a category, then a course that is unlocked.'], ['Start the course. It runs while you are away.']]);
   }
   const ticker = own.ticker ? [] : [['Buy a Stock Ticker for 50 points, if you don\u2019t have one yet.', URLS.points, 'Points']];
+  const cay = `${+(caymanRate(u) / 12).toFixed(3)}% a month`;
   if (bankIt) {
     const trip = FLIGHTS['Cayman Islands'][0] * 2 * (METHODS[set.method] || 1);
-    if (inCayman) add('cash', 98, `Deposit ${money(idle)} in the Cayman bank`, 'Do this before you fly home. It earns 0.5% a month on the lowest balance you hold that month, so leave it in for whole months when you can.', [['Open Torn. It shows the Cayman Islands while you are there.', URLS.home, 'Torn home'], ['Open the bank there and deposit your cash.'], ['Then travel back to Torn.', URLS.home, 'Torn home']], 'any');
+    if (inCayman) add('cash', 98, `Deposit ${money(idle)} in the Cayman bank`, `Do this before you fly home. It earns ${cay} on the lowest balance you hold that month, so leave it in for whole months when you can.`, [['Open Torn. It shows the Cayman Islands while you are there.', URLS.home, 'Torn home'], ['Open the bank there and deposit your cash.'], ['Then travel back to Torn.', URLS.home, 'Torn home']], 'any');
     else if (early) add('cash', 88, `Move ${money(idle)} off your hands`, 'Money in your wallet can be mugged. The Cayman bank needs travel, which opens at level 15.', [['Open the city bank.', URLS.bank, 'Bank'], ['Invest what you won\u2019t need until the term ends.'], ...ticker, ['Put the rest in stocks, which you can sell at any time in Torn.', URLS.stocks, 'Stocks']]);
-    else add('cash', 88, `Bank ${money(idle)} in the Cayman Islands`, `Money in your wallet can be mugged. The Cayman bank pays 0.5% a month on the lowest balance you hold that month. The flight there and back takes about ${span(trip * 6e4)}.`, [
+    else add('cash', 88, `Bank ${money(idle)} in the Cayman Islands`, `Money in your wallet can be mugged. The Cayman bank pays ${cay} on the lowest balance you hold that month. The flight there and back takes about ${span(trip * 6e4)}.`, [
       ['Open the travel page and choose the Cayman Islands.', URLS.travel, 'Travel'], [`Fly there${set.method === 'Standard' ? '. A standard ticket costs $10,000' : ''}.`], ['When you land, open the bank there and deposit your cash.', URLS.home, 'Torn home'], ['Buy items to resell, then fly home.'], [`Can\u2019t fly now? Park the money in stocks. Selling costs a 0.1% fee and prices can fall.${own.ticker ? '' : ' You need a Stock Ticker (50 points).'}`, URLS.stocks, 'Stocks']]);
   }
   if (put) add('invest', cash > set.cashLimit ? 88 : 70 + boost('money', 14), `Put ${money(plan.moved)} to work`, `It would earn about ${money(plan.gain / 365)} more a day than it does now.`, plan.steps);
@@ -351,6 +438,11 @@ function advise(D, set, now) {
     if (matured) add('bank', 86, 'Collect your bank investment', `${money(M.city_bank.amount + (M.city_bank.profit || 0))} has matured.`, [['Open the bank and collect your money.', URLS.bank, 'Bank'], ['Choose a new term and invest again, so that it keeps earning.']]);
     else if (liquid >= 1e6) add('bank', 58 + boost('money', 14), 'Start a bank investment', `You have ${money(liquid)} in cash${M.vault ? ' and vault' : ''}, and nothing invested. Longer terms pay a better rate, but the money is locked in.`, [
       ...(M.vault > cash ? [['Take the money out of your vault.', URLS.vault, 'Vault']] : []), ['Open the bank.', URLS.bank, 'Bank'], ['Choose how long you can go without the money.'], ['Enter the amount and invest.']]);
+  }
+  const buy = planned(set);
+  if (buy && buy.at && buy.at - now < 3 * DAY) {
+    const cay = M ? Math.min(M.cayman_bank, buy.amount) : 0;
+    add('purchase', 87, `Get ${money(buy.amount)} ready for ${buy.name}`, buy.at > now ? `You planned to buy it in ${span(buy.at - now)}.` : 'The date you planned has come.', [...(cay ? [[`Fly to the Cayman Islands and withdraw ${money(cay)}.`, URLS.travel, 'Travel'], ['Fly straight home, because cash in your wallet can be mugged.']] : []), ['Open the trade or the seller\u2019s offer, and check the price and what is included.', URLS.home, 'Torn home'], ['Pay. Then clear the planned purchase in Settings here.']]);
   }
   const sp = stockPlan(u, g), ready = sp.filter(s => s.ready);
   if (ready.length) add('dividend', 84, `Collect ${plural(ready.length, 'stock benefit')}`, 'The next one doesn\u2019t start counting until you collect.', [...ready.map(s => [`Open ${s.name} (${s.acr}) and collect: ${s.desc}.`, stockUrl(s.id, 'dividend'), s.acr]), ['Got an item? Use it or sell it.', URLS.items, 'Your items']]);
@@ -407,6 +499,7 @@ function upcoming(D, set, now) {
   if (u.education && u.education.current) add(u.education.current.until * 1000, 'Course finishes', URLS.edu);
   if (u.money && u.money.city_bank) add(u.money.city_bank.until * 1000, 'Bank investment matures', URLS.bank);
   if (u.organizedCrime && u.organizedCrime.ready_at) add(u.organizedCrime.ready_at * 1000, `${u.organizedCrime.name} is ready`, URLS.oc);
+  const buy = planned(set); if (buy) add(buy.at, `Planned purchase: ${buy.name}`, URLS.travel);
   if (u.virus) add(u.virus.until * 1000, 'Virus is coded', URLS.pc);
   add(nextReset(now), 'New Torn day: refills reset', URLS.points);
   return out.sort((a, b) => a.at - b.at);
@@ -426,7 +519,8 @@ function milestones(D, set) {
   if (u.battlestats) add(tot >= 1e5, 'Reach 100,000 total battle stats', 'Better gyms matter most here.', train);
   if (gp && gp.next) add(false, `Unlock ${gp.next.name}`, 'Gyms unlock as you train.', [['Open the gym and keep training until it unlocks.', URLS.gym, 'Gym'], [`Buy the membership for ${money(gp.next.cost)}.`, URLS.gym, 'Gym'], ['Switch to it.']]);
   if (u.profile && u.profile.property) add(/private island/i.test(u.profile.property.name), 'Live on a Private Island', 'More happy means better gym gains. Renting is cheaper to start.', [['Compare islands to rent.', URLS.rentals, 'Rental market'], ['Look for high happy, and check the daily cost and length.'], ['Rent it, then move in.', URLS.properties, 'Your properties']]);
+  const home = homeInfo(u, g); if (home && /private island/i.test(home.name) && home.mine != null) add(home.mine, 'Own your Private Island', 'No more rent, and you choose the upgrades.', [['Compare islands for sale, or ask your landlord.', URLS.properties, 'Your properties'], ['Set the price aside under Settings, so the money plan leaves it alone.'], ['Check the upgrades listed on the Progress page before you pay.']]);
   if (u.battlestats) add(tot >= 1e7, 'Reach 10 million total battle stats', 'Specialist gyms and happy jumps come into play.', train);
   return out;
 }
-if (typeof module !== 'undefined') module.exports = { moneyPlan, bankTerms, owned, fit, meritPlan, tripSteps, stockSteps, URLS, advise, upcoming, milestones, bar, stockPlan, travelPlan, museumPlan, eduPlan, gymPlan, benefitValue, DEFAULTS, money, span, nextReset };
+if (typeof module !== 'undefined') module.exports = { parseMoney, planned, homeInfo, caymanRate, accountSummary, moneyPlan, bankTerms, owned, fit, meritPlan, tripSteps, stockSteps, URLS, advise, upcoming, milestones, bar, stockPlan, travelPlan, museumPlan, eduPlan, gymPlan, benefitValue, DEFAULTS, money, span, nextReset };
