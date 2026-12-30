@@ -48,6 +48,14 @@ A(!has(ids(mk(rich), B), 'purchase')); r = ids(mk(rich), { ...B, buyDate: '2026-
 A.equal(E.caymanRate({ perks: { faction: ['+ 25% offshore banking interest'], job: [] } }), 7.5); A.equal(E.caymanRate({}), 6);
 let hm = E.homeInfo(mk().user, mk().g); A.deepEqual(hm.missing, ['Sauna', 'Medium Pool (has Small Pool)', 'Medium Vault']); A.equal(hm.mine, false); A.equal(E.homeInfo({}, {}), null);
 let sm = E.accountSummary(mk(), B, now); A(!/SamplePlayer|Landlord|undefined|NaN|null/.test(sm), sm); E.accountSummary({ t: now, user: {}, g: {} }, S, now);
+// stock blocks while abroad
+const abroad = c => mk(u => { u.profile.status = { state: 'Abroad' }; u.travel = { destination: c, arrival_at: now / 1000 - 30 }; u.money.cayman_bank = 9e8; }), T3 = Date.UTC(2026, 11, 3);
+let bk = E.blockPlan(mk(u => { u.money.cayman_bank = 9e8; }), S, T3); A.equal(bk.budget, 911.4e6); A(bk.blocks > 1 && bk.total <= bk.budget && bk.left === bk.budget - bk.total); A.equal(bk.total, bk.buy.reduce((a, b) => a + b.cost, 0));
+bk = E.blockPlan(abroad('Cayman Islands'), S, now); A(bk.buy.every(b => b.need * b.s.price <= b.cost)); A(bk.withdraw >= bk.total - bk.home && bk.withdraw <= 9e8); A(bk.steps.some(x => /^Open the bank here/.test(x[0]))); okSteps(bk.steps, 'blocks');
+A.equal(E.blockPlan(abroad('Cayman Islands'), { ...S, buyAmount: 8e8 }, now).budget, 111.4e6);
+r = ids(abroad('Cayman Islands')); A.equal(top(r), 'blocks'); A(!has(r, 'cash')); r.now.forEach(a => seen.add(a.id));
+A(E.blockPlan(abroad('Japan'), S, now).steps.some(x => /^Fly to the Cayman/.test(x[0]))); A.equal(top(ids(abroad('Japan'))), 'abroad'); A(has(ids(abroad('Japan')), 'blocks'));
+A(E.blockPlan(abroad('Cayman Islands'), S, Date.UTC(2026, 11, 30)).wait); { const d = abroad('Cayman Islands'); d.user.money.city_bank = null; A(!has(ids(d), 'blocks')); } A.equal(E.blockPlan(mk(), S, now).blocks, 0); A.equal(E.blockPlan({ t: now, user: {}, g: {} }, S, now), null); A(!has(ids(mk(u => { u.money.cayman_bank = 9e8; })), 'blocks'));
 const all = [...require('fs').readFileSync(__dirname + '/engine.js', 'utf8').matchAll(/\badd\('([a-z-]+)', /g)].map(m => m[1]); A.deepEqual([...new Set(all)].filter(x => !seen.has(x)), []); console.log(seen.size + ' suggestion types checked');
 // money advisor
 const mp = f => E.moneyPlan(mk(f), S, now), kinds = p => p.moves.map(m => m.kind + (m.s ? m.s.acr : m.days));

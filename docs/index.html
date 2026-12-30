@@ -347,6 +347,7 @@ function moneyPlan(D, set, now) {
     }
   }
   const run = (c, sk) => allot(c, sp, terms, bankFree, sk, limit, CAYMAN);
+  const funds = { home: cash, cayman: lvl && lvl < 15 ? 0 : spareCay };
   let best = run(cash, skip);
   const better = c => { const sk = c.s ? new Set([...skip, c.s.id]) : skip, r = run(cash + c.amount, sk); // Cayman money with nowhere better to go simply stays there.
     const stay = c.kind === 'cayman' ? Math.min(r.left, c.amount) : 0;
@@ -384,7 +385,30 @@ function moneyPlan(D, set, now) {
     }
     if (best.moves.some(m => m.kind === 'stock')) steps.push(['Come back to collect each payout. This page tells you when one is ready.']);
   }
-  return { places, total, year, rate: total ? year / total * 100 : 0, sources, hold, waitMonth, caymanRate: CAYMAN, moves: best.moves, moved: best.moves.reduce((a, m) => a + m.amount, 0), left: best.left, inHand: Math.min(M.wallet, best.left + keep), gain, target: best.target, wait: wait && { s: wait.c.s, days: wait.c.s.daysLeft, gain: wait.gain }, options, steps, bankUntil: bankFree ? null : cb.until * 1000 };
+  return { funds, bankFree, places, total, year, rate: total ? year / total * 100 : 0, sources, hold, waitMonth, caymanRate: CAYMAN, moves: best.moves, moved: best.moves.reduce((a, m) => a + m.amount, 0), left: best.left, inHand: Math.min(M.wallet, best.left + keep), gain, target: best.target, wait: wait && { s: wait.c.s, days: wait.c.s.daysLeft, gain: wait.gain }, options, steps, bankUntil: bankFree ? null : cb.until * 1000 };
+}
+// Which stock blocks the money outside the plan's reserves can buy, with exact shares and dollars.
+function blockPlan(D, set, now) {
+  const u = D.user, p = moneyPlan(D, set, now); if (!p) return null;
+  const { home, cayman } = p.funds, budget = Math.floor(home + cayman), P = place(u, now), sp = stockPlan(u, D.g).filter(s => !s.done);
+  const res = allot(budget, sp, [], false, new Set(), 0, p.caymanRate), by = new Map();
+  // Several blocks of one stock become one purchase.
+  for (const m of res.moves) { const o = by.get(m.s.id) || { s: m.s, blocks: 0, need: 0, year: 0 }; o.blocks++; o.need += m.need; o.year += m.year; by.set(m.s.id, o); }
+  const buy = [...by.values()].map(o => ({ ...o, cost: Math.ceil(o.need * o.s.price), rate: o.year / (o.need * o.s.price) * 100 }));
+  const any = sp.map(s => { const need = Math.max(1, s.need); return { s, need, cost: Math.ceil(need * s.price), rate: s.val && s.freq ? s.val * 365 / s.freq / (need * s.price) * 100 : null }; }).filter(x => x.cost <= budget).sort((a, b) => (b.rate || 0) - (a.rate || 0) || a.cost - b.cost);
+  const total = buy.reduce((a, b) => a + b.cost, 0), blocks = buy.reduce((a, b) => a + b.blocks, 0);
+  // Take 1% extra out of the Cayman bank, because prices move before you can buy.
+  const short = Math.max(0, total - home), withdraw = short ? Math.min(Math.floor(cayman), Math.ceil(short + total * 0.01)) : 0;
+  const d = new Date(now), end = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1), lost = withdraw * p.caymanRate / 1200, gain = buy.reduce((a, b) => a + b.year, 0);
+  const wait = withdraw && lost > gain * (end - now) / DAY / 365 ? { at: end, lost } : null;
+  const steps = [], inCayman = P.state === 'Abroad' && P.country === 'Cayman Islands';
+  if (wait) steps.push([`If you can, wait for the new month, in ${span(end - now)}. Withdrawing sooner costs up to ${money(lost)} of this month\u2019s interest.`]);
+  if (withdraw) steps.push([`${inCayman ? 'Open the bank here' : 'Fly to the Cayman Islands, open the bank'} and withdraw $${num(withdraw)}. That includes up to 1% extra in case prices rise.`, inCayman ? URLS.home : URLS.travel, inCayman ? 'Torn home' : 'Travel']);
+  if (P.state !== 'Okay' || withdraw) steps.push(['Fly home. Torn doesn\u2019t let you trade stocks while travelling, and cash in your wallet can be mugged once you land.', URLS.home, 'Torn home']);
+  if (u.money.vault > 0 && total > u.money.wallet + withdraw) steps.push(['Take your money out of your vault.', URLS.vault, 'Vault']);
+  if (!owned(D).ticker) steps.push(['Buy a Stock Ticker for 50 points, if you don\u2019t have one yet.', URLS.points, 'Points']);
+  for (const b of buy) steps.push([`Buy ${num(b.need)} shares of ${b.s.name} for $${num(b.cost)}. That is ${plural(b.blocks, 'block')}, about ${b.rate.toFixed(1)}% a year.`, stockUrl(b.s.id, 'owned'), b.s.acr]);
+  return { budget, home, cayman, buy, any, total, blocks, left: budget - total, withdraw, wait, steps, inCayman, away: P.state === 'Abroad' || P.state === 'Traveling', bankFree: p.bankFree };
 }
 // Plain text about the account, to paste into a chat. Leaves out the key, name and player id.
 function accountSummary(D, set, now) {
@@ -406,6 +430,7 @@ function accountSummary(D, set, now) {
   if (u.skills) add('Crime skills', u.skills.filter(s => s.level > 1).map(s => `${s.name} ${Math.floor(s.level)}`).join(', ') || 'none yet');
   if ('job' in u) add('Job', u.job ? u.job.position : 'none');
   if ('faction' in u) add('Faction', u.faction ? 'yes' : 'none');
+  const bk = blockPlan(D, set, now); if (bk) add('Stock blocks affordable now', bk.blocks ? `${bk.buy.map(b => `${b.s.acr} ${plural(b.blocks, 'block')}, ${num(b.need)} shares, $${num(b.cost)}`).join('; ')}; total $${num(bk.total)} of $${num(bk.budget)}` : `none with $${num(bk.budget)}`);
   add('Travel', `${f.method}, ${plural(f.capacity, 'item')}`);
   if (u.perks) for (const k of Object.keys(u.perks)) if (u.perks[k] && u.perks[k].length) add(`Perks, ${k}`, u.perks[k].join('; '));
   // The rest helps with planning. Each part is skipped if the key can't read it.
@@ -447,7 +472,9 @@ function advise(D, set, now) {
     ['Open your medical items.', URLS.medical, 'Medical items'], ['Use one. Stronger items take more time off.'], ['Repeat until you are out, or wait if your medical cooldown is full.'], ...(u.faction ? [['None left? Look in your faction\u2019s armoury.', URLS.armouryMed, 'Medical armoury']] : [])], 'any');
   if (P.state === 'Jail') add('jail', 97, 'Get out of jail', `You are out in ${P.until ? span(P.until - now) : 'a while'}.`, [
     ['Open the jail and find your name.', URLS.jail, 'Jail'], ['Ask a friend or your faction to bust you or pay your bail.', URLS.messages, 'Messages'], ['Or wait. You are released when the timer ends.']], 'any');
-  const inCayman = P.state === 'Abroad' && P.country === 'Cayman Islands', plan = moneyPlan(D, set, now), put = plan && plan.moved >= 1e6 && plan.gain > 0, idle = put ? plan.inHand : cash, bankIt = M && idle > set.cashLimit;
+  const inCayman = P.state === 'Abroad' && P.country === 'Cayman Islands', plan = moneyPlan(D, set, now), put = plan && plan.moved >= 1e6 && plan.gain > 0, away = P.state === 'Abroad' || P.state === 'Traveling', bp = away && !(plan && plan.moves.length && plan.moves[0].kind === 'bank') ? blockPlan(D, set, now) : null, // a free bank that pays more comes first
+     idle0 = put ? plan.inHand : cash, idle = bp && bp.blocks ? Math.min(idle0, Math.max(0, cash - bp.total)) : idle0, bankIt = M && idle > set.cashLimit;
+  if (bp && bp.blocks) add('blocks', bp.inCayman ? 99 : 95, `You can afford ${plural(bp.blocks, 'stock block')}`, `${bp.buy.map(b => `${b.s.acr}${b.blocks > 1 ? ` \u00d7 ${b.blocks}` : ''}`).join(', ')}, for $${num(bp.total)} in total.${bp.withdraw && !bp.inCayman ? ' This uses money in your Cayman bank.' : ''}`, bp.steps, 'any');
   if (P.state === 'Abroad') {
     const c = P.country && travelPlan(g, set).find(x => x.country === P.country), n = c && c.goods.slice(0, 2).map(x => `${x.name} (${money(x.gain)} profit each)`).join(' or ');
     add('abroad', 96, `Stock up in ${the(P.country)}, then fly home`, n ? `Best margins here: ${n}.` : 'Fill your travel slots before you leave.', [
@@ -601,7 +628,7 @@ function milestones(D, set) {
   if (u.battlestats) add(tot >= 1e7, 'Reach 10 million total battle stats', 'Specialist gyms and happy jumps come into play.', train);
   return out;
 }
-if (typeof module !== 'undefined') module.exports = { parseMoney, planned, homeInfo, caymanRate, accountSummary, moneyPlan, bankTerms, owned, fit, meritPlan, tripSteps, stockSteps, URLS, advise, upcoming, milestones, bar, stockPlan, travelPlan, museumPlan, eduPlan, gymPlan, benefitValue, DEFAULTS, money, span, nextReset };
+if (typeof module !== 'undefined') module.exports = { blockPlan, parseMoney, planned, homeInfo, caymanRate, accountSummary, moneyPlan, bankTerms, owned, fit, meritPlan, tripSteps, stockSteps, URLS, advise, upcoming, milestones, bar, stockPlan, travelPlan, museumPlan, eduPlan, gymPlan, benefitValue, DEFAULTS, money, span, nextReset };
 
 // Sample account in the same shape the API returns. Used by the demo and by the tests.
 function demoData(now) {
@@ -979,11 +1006,24 @@ function viewAdvisor(p, u, fs) {
   <section><h2>Where your money is</h2><ul class="lines">${p.places.map(x => `<li><b>${link(x.url, esc(x.name))}</b><span>${money(x.amount)}</span><p>${x.rate == null ? '' : pct(x.rate) + ' a year. '}${esc(x.note)}.</p></li>`).join('')}</ul></section>
   <section><h2>Best returns for you</h2><p>Bank rates include your merits. Stock rates use today\u2019s share and item prices, and share prices can fall.</p><ul class="lines">${p.options.slice(0, 10).map(o => `<li><b>${link(o.url, esc(o.name))}</b><span>${pct(o.rate)}</span>${o.cost ? `<p>${money(o.cost)} needed</p>` : ''}</li>`).join('')}</ul></section>`;
 }
+function viewBlocks(b) {
+  if (!b) return '';
+  const from = [b.home > 0 && `${money(b.home)} at home`, b.cayman > 0 && `${money(b.cayman)} in the Cayman bank`].filter(Boolean).join(' and ');
+  const line = (x, note) => `<li><b>${link(stockUrl(x.s.id, 'owned'), esc(x.s.name))}</b><span>$${num(x.cost)}</span><p>${num(x.need)} shares${note}</p></li>`;
+  const best = b.blocks ? `<p>You have <b>$${num(b.budget)}</b> to spend${from ? `: ${from}` : ''}. Money you set aside is not counted.</p>
+  <h3>Best set to buy: ${plural(b.blocks, 'block')} for $${num(b.total)}</h3><ul class="lines">${b.buy.map(x => line(x, `, ${plural(x.blocks, 'block')}, ${pct(x.rate)} a year. Pays ${esc(x.s.desc)} every ${plural(x.s.freq, 'day')}.`)).join('')}<li><b>Left over</b><span>$${num(b.left)}</span></li></ul>${stepList(b.steps)}${b.bankFree ? '<p>Your city bank is free too. If the money plan picks the bank, it pays more than these blocks.</p>' : ''}`
+    : `<p>You have $${num(b.budget)} to spend. No block that beats the Cayman bank costs that little yet.</p>`;
+  const any = b.any.length ? `<details class="more"><summary>Any one of ${plural(b.any.length, 'stock')} fits your budget</summary><p>You can afford the next block of each of these, but maybe not all of them together.</p><ul class="lines">${b.any.map(x => line(x, `. ${x.rate ? `${pct(x.rate)} a year. ` : ''}${esc(x.s.desc)}.`)).join('')}</ul></details>` : '';
+  return `<section class="blocks"><h2>Stock blocks you can afford</h2>${best}${any}<p>Share prices can be up to 15 minutes old.</p></section>`;
+}
 function viewMoney() {
   const fs = fit(D, set), have = owned(D), u = D.user, g = D.g, t = travelPlan(g, fs), sp = stockPlan(u, g), mu = museumPlan(g, D.inv), out = [];
   const lvl = u.profile ? u.profile.level : 0;
   const trips = `<section><h2>Best trips</h2><p>${lvl && lvl < 15 ? 'Travel opens at level 15. ' : ''}Profit with ${plural(fs.capacity, 'item')}, ${esc(fs.method.toLowerCase())} flights, at today\u2019s market value. Torn\u2019s API has no overseas stock levels, so check stock first.</p><div class="acts">${link(URLS.travelStock, 'Check stock', 'btn small')}${link(URLS.travel, 'Open travel', 'btn small ghost')}</div>${t.length ? `<ol class="trips">${t.map(x => `<li><b>${esc(x.country)}</b><b class="r">${money(x.hourly)}/h</b><p>${x.goods.slice(0, 3).map(i => `${esc(i.name)} +${money(i.gain)}`).join(', ')}</p><small>${span(x.trip * 6e4)} return, ${money(x.profit)} a trip, bring ${money(x.cash)}</small>${how(tripSteps(x))}</li>`).join('')}</ol>` : '<p>Waiting for item prices.</p>'}</section>`;
-  out.push(`<div class="two"><div>${viewAdvisor(moneyPlan(D, fs, Date.now()), u, fs)}</div><div>${trips}`);
+  // Abroad, the shopping list comes first.
+  const bp = blockPlan(D, fs, Date.now()), parts = [viewAdvisor(moneyPlan(D, fs, Date.now()), u, fs), viewBlocks(bp)];
+  if (bp && bp.away) parts.reverse();
+  out.push(`<div class="two"><div>${parts.join('')}</div><div>${trips}`);
   const priced = sp.filter(s => s.roi).sort((a, b) => b.roi - a.roi), rest = sp.filter(s => !s.roi && !s.done);
   if (sp.length) out.push(`<section><h2>Stock benefits</h2><p>Yearly return on the next block, from today\u2019s share price and item values. Benefits that have no market value are listed underneath.</p><ol class="trips">${priced.slice(0, 12).map(s => `<li><b>${esc(s.acr)}${s.inc ? `, ${plural(s.inc, 'block')} owned` : ''}</b><b class="r">${s.roi.toFixed(1)}%</b><p>${esc(s.desc)} every ${plural(s.freq, 'day')}</p><small>${s.ready ? 'Ready to collect now' : `${money(s.cost)} to reach the next block`}</small>${how(stockSteps(s, have.ticker))}</li>`).join('')}</ol>${rest.length ? `<details class="more"><summary>${plural(rest.length, 'other benefit')}</summary><ul class="lines">${rest.map(s => `<li><b>${esc(s.acr)}</b><span>${money(s.cost)}</span><p>${esc(s.desc)}</p>${how(stockSteps(s, have.ticker))}</li>`).join('')}</ul></details>` : ''}${link(URLS.stocks, 'Open stocks', 'btn small')}</section>`);
   if (mu.length) out.push(`<section><h2>Museum sets</h2>${mu.map(m => `<p><b>${esc(m.name)}</b>: ${m.sets ? `${plural(m.sets, 'complete set')}, worth ${num(m.sets * m.points)} points.` : `${m.owned} of ${m.size} types.`} ${m.miss.length ? `${m.sets ? 'For another, get' : 'Missing'} ${m.miss.slice(0, 6).map(x => link(URLS.market + '#/market/view=search&itemID=' + x.id, esc(x.name))).join(', ')}${m.miss.length > 6 ? ` and ${m.miss.length - 6} more` : ''}.` : ''}</p>`).join('')}${stepList([['Buy the missing items named above, or bring them back from trips.', URLS.market, 'Item market'], ['Open the museum and trade in each complete set.', URLS.museum, 'Museum'], ['Use the points, or sell them.', URLS.pmarket, 'Points market']])}</section>`);
